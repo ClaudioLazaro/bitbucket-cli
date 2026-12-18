@@ -86,14 +86,15 @@ jobs:
       - name: Package deb and rpm
         if: matrix.goos == 'linux'
         env:
-          GOARCH: ${{ matrix.goarch }}
+          PKG_ARCH: ${{ matrix.goarch }}
           VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          bin_dir="$(mktemp -d)"
+          GOBIN="$bin_dir" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.46.0
           cat > /tmp/nfpm.yaml <<EOF
           name: bk
-          arch: ${GOARCH}
+          arch: ${PKG_ARCH}
           platform: linux
           version: ${VERSION}
           version_schema: semver
@@ -104,9 +105,10 @@ jobs:
             - src: dist/bk
               dst: /usr/bin/bk
           EOF
-          nfpm package --config /tmp/nfpm.yaml --target dist/ --packager deb
-          nfpm package --config /tmp/nfpm.yaml --target dist/ --packager rpm
+          "$bin_dir/nfpm" package --config /tmp/nfpm.yaml --target dist/ --packager deb
+          "$bin_dir/nfpm" package --config /tmp/nfpm.yaml --target dist/ --packager rpm
           rm dist/bk
+          rm -rf "$bin_dir"
 
       - name: Smoke test
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
