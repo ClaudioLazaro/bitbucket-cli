@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os/exec"
 	"strings"
@@ -120,6 +121,18 @@ func Fetch(ctx context.Context, remote, refspec string) error {
 	return err
 }
 
+// RemoteExists reports whether a remote with that name is configured.
+func RemoteExists(ctx context.Context, name string) bool {
+	_, err := Run(ctx, "remote", "get-url", name)
+	return err == nil
+}
+
+// AddRemote adds a new remote pointing at url.
+func AddRemote(ctx context.Context, name, rawURL string) error {
+	_, err := Run(ctx, "remote", "add", name, rawURL)
+	return err
+}
+
 // Checkout switches to an existing branch.
 func Checkout(ctx context.Context, branch string) error {
 	_, err := Run(ctx, "checkout", branch)
@@ -165,17 +178,24 @@ func ParseRemoteURL(raw string) (host, owner, slug string, ok bool) {
 	}
 	path = strings.TrimSuffix(path, ".git")
 	parts := strings.Split(path, "/")
-	switch {
-	case len(parts) >= 4 && parts[0] == "projects" && parts[2] == "repos":
-		owner, slug = parts[1], parts[3]
-	case len(parts) >= 3 && parts[0] == "scm":
-		owner, slug = parts[1], parts[2]
-	case len(parts) >= 2:
-		owner, slug = parts[len(parts)-2], parts[len(parts)-1]
-	default:
-		return "", "", "", false
+	// Data Center instances may be deployed under a context path
+	// (/bitbucket/projects/PROJ/repos/repo, /bitbucket/scm/PROJ/repo.git), so
+	// scan for the identifying segments instead of assuming they start at 0.
+	for i := 0; i+3 < len(parts); i++ {
+		if parts[i] == "projects" && parts[i+2] == "repos" && parts[i+1] != "" && parts[i+3] != "" {
+			return host, parts[i+1], parts[i+3], true
+		}
 	}
-	return host, owner, slug, true
+	for i := 0; i+2 < len(parts); i++ {
+		if parts[i] == "scm" && parts[i+1] != "" && parts[i+2] != "" {
+			return host, parts[i+1], parts[i+2], true
+		}
+	}
+	if len(parts) >= 2 && parts[len(parts)-2] != "" && parts[len(parts)-1] != "" {
+		owner, slug = parts[len(parts)-2], parts[len(parts)-1]
+		return host, owner, slug, true
+	}
+	return "", "", "", false
 }
 
 // RepoFromRemotes discovers the repository from git remotes that point at the
@@ -219,10 +239,23 @@ func hostMatches(remoteHost, configured string) bool {
 	if remoteHost == configured {
 		return true
 	}
-	// Ignore default ports when comparing.
-	remoteHost = strings.TrimSuffix(remoteHost, ":443")
-	remoteHost = strings.TrimSuffix(remoteHost, ":22")
-	configured = strings.TrimSuffix(configured, ":443")
-	configured = strings.TrimSuffix(configured, ":22")
-	return remoteHost == configured
+	// Compare hostnames without ports: the SSH remote of a Data Center host
+	// usually uses port 7999 while the REST API is configured on 443.
+	return stripPort(remoteHost) == stripPort(configured)
+}
+
+func stripPort(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return strings.Trim(h, "[]")
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return strings.Trim(host, "[]")
+	}
+	// Bare IPv6 literals have more than one colon and no port.
+	if strings.Count(host, ":") <= 1 {
+		if i := strings.LastIndex(host, ":"); i > 0 {
+			return host[:i]
+		}
+	}
+	return host
 }

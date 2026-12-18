@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -20,7 +21,7 @@ import (
 
 // NewCmdAPI returns the api command.
 func NewCmdAPI(f *cmdutil.Factory) *cobra.Command {
-	var methodFlag, input string
+	var methodFlag, input, jqExpr string
 	var fields, rawFields, headerFlags []string
 	var paginate, silent, include bool
 
@@ -96,7 +97,7 @@ Examples:
 					return fmt.Errorf("--input is only valid for POST, PUT, and PATCH")
 				}
 				for key, value := range fieldMap {
-					query.Set(key, fmt.Sprint(value))
+					flattenQuery(key, value, query)
 				}
 			default:
 				if input != "" {
@@ -129,13 +130,17 @@ Examples:
 				if silent {
 					return nil
 				}
+				encoded, err := json.Marshal(items)
+				if err != nil {
+					return err
+				}
+				if jqExpr != "" {
+					return cmdutil.RunJQ(app.IO.Out, jqExpr, encoded)
+				}
 				return writeJSON(app.IO.Out, items)
 			}
 
 			resp, data, err := app.Client.Do(ctx, method, path, body, "application/json", headers)
-			if err != nil {
-				return err
-			}
 			if include && resp != nil {
 				fmt.Fprintf(app.IO.Out, "HTTP %s\n", resp.Status)
 				keys := make([]string, 0, len(resp.Header))
@@ -150,11 +155,20 @@ Examples:
 				}
 				fmt.Fprintln(app.IO.Out)
 			}
+			if err != nil {
+				return err
+			}
 			if silent {
 				return nil
 			}
 			if len(bytes.TrimSpace(data)) == 0 {
 				return nil
+			}
+			if jqExpr != "" {
+				if !json.Valid(data) {
+					return fmt.Errorf("--jq requires a JSON response")
+				}
+				return cmdutil.RunJQ(app.IO.Out, jqExpr, data)
 			}
 			if json.Valid(data) {
 				var out bytes.Buffer
@@ -181,6 +195,7 @@ Examples:
 	cmd.Flags().BoolVar(&paginate, "paginate", false, "Follow pagination and print all results as a JSON array")
 	cmd.Flags().BoolVar(&silent, "silent", false, "Do not print the response body")
 	cmd.Flags().BoolVar(&include, "include", false, "Print the response status and headers")
+	cmd.Flags().StringVar(&jqExpr, "jq", "", "Filter the JSON response with a jq expression")
 	return cmd
 }
 
@@ -220,5 +235,46 @@ func mergeMaps(dst, src map[string]any) {
 			continue
 		}
 		dst[key] = value
+	}
+}
+
+// flattenQuery converts nested -f keys (a.b=1) into dotted query parameters
+// instead of Go map formatting. Complex raw-field values are JSON-encoded.
+func flattenQuery(prefix string, value any, q url.Values) {
+	switch typed := value.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			child := key
+			if prefix != "" {
+				child = prefix + "." + key
+			}
+			flattenQuery(child, typed[key], q)
+		}
+	case []any:
+		for _, item := range typed {
+			flattenQuery(prefix, item, q)
+		}
+	case nil:
+		q.Add(prefix, "")
+	case string:
+		q.Add(prefix, typed)
+	case bool:
+		q.Add(prefix, strconv.FormatBool(typed))
+	case float64:
+		q.Add(prefix, strconv.FormatFloat(typed, 'f', -1, 64))
+	case json.Number:
+		q.Add(prefix, typed.String())
+	default:
+		data, err := json.Marshal(typed)
+		if err != nil {
+			q.Add(prefix, fmt.Sprint(typed))
+			return
+		}
+		q.Add(prefix, string(data))
 	}
 }

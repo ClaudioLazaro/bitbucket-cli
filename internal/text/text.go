@@ -5,17 +5,18 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"github.com/mattn/go-runewidth"
 )
 
-// DisplayWidth returns the number of runes in s. It is a deliberately simple
-// width calculation: wide runes count as one column, which is good enough for
-// the tables this CLI renders.
+// DisplayWidth returns the terminal column width of s, accounting for wide
+// CJK characters and combining marks.
 func DisplayWidth(s string) int {
-	return utf8.RuneCountInString(s)
+	return runewidth.StringWidth(s)
 }
 
-// Truncate shortens s to at most width runes, appending "..." when truncated.
+// Truncate shortens s to at most width columns, appending "..." when
+// truncated.
 func Truncate(s string, width int) string {
 	if width <= 0 {
 		return ""
@@ -26,11 +27,10 @@ func Truncate(s string, width int) string {
 	if width <= 3 {
 		return strings.Repeat(".", width)
 	}
-	runes := []rune(s)
-	return string(runes[:width-3]) + "..."
+	return runewidth.Truncate(s, width, "...")
 }
 
-// PadRight pads s with spaces up to width runes.
+// PadRight pads s with spaces up to width columns.
 func PadRight(s string, width int) string {
 	if n := width - DisplayWidth(s); n > 0 {
 		return s + strings.Repeat(" ", n)

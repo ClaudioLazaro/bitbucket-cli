@@ -17,6 +17,7 @@ cd bitbucket-cli
 make build      # bin/bk com versão/commit/data
 make lint       # gofmt + go vet
 make test       # go test ./...
+make test-race  # go test -race ./...
 make docs       # regenera docs/commands.md
 ```
 
@@ -66,8 +67,7 @@ test/                   integração com API falsa e e2e do binário
   credencial é um passo separado e precisa de autorização explícita.
 - O teste e2e compila o binário (`test/e2e_test.go`); não o substitua por um
   mock de `main`.
-- Rode `go test -race ./internal/... ./test` antes de enviar mudanças de
-  concorrência, retry ou armazenamento.
+- Rode `make test-race` antes de enviar; o CI roda os testes com `-race`.
 - Um comando novo sem teste de integração não é considerado pronto.
 - `docs/commands.md` é gerado; se você adicionar um comando sem regenerar, o
   teste `TestCommandReferenceCoversEveryCommand` falha.

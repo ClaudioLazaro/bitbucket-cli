@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   build:
@@ -78,7 +79,34 @@ jobs:
           else
             (cd dist && tar -czf "${name}.tar.gz" "${binary}")
           fi
-          rm "dist/${binary}"
+          if [ "${GOOS}" != "linux" ]; then
+            rm "dist/${binary}"
+          fi
+
+      - name: Package deb and rpm
+        if: matrix.goos == 'linux'
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          cat > /tmp/nfpm.yaml <<EOF
+          name: bk
+          arch: ${GOARCH}
+          platform: linux
+          version: ${VERSION}
+          version_schema: semver
+          maintainer: Claudio Lazaro
+          description: Bitbucket CLI inspired by the GitHub CLI
+          license: MIT
+          contents:
+            - src: dist/bk
+              dst: /usr/bin/bk
+          EOF
+          nfpm package --config /tmp/nfpm.yaml --target dist/ --packager deb
+          nfpm package --config /tmp/nfpm.yaml --target dist/ --packager rpm
+          rm dist/bk
 
       - name: Smoke test
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
@@ -112,7 +140,9 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum *.tar.gz *.zip > checksums.txt
+          shopt -s nullglob
+          files=(*.tar.gz *.zip *.deb *.rpm)
+          sha256sum "${files[@]}" > checksums.txt
           cat checksums.txt
 
       - uses: actions/upload-artifact@v7
@@ -137,8 +167,38 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum *.tar.gz *.zip > checksums.txt
+          shopt -s nullglob
+          files=(*.tar.gz *.zip *.deb *.rpm)
+          sha256sum "${files[@]}" > checksums.txt
           cat checksums.txt
+
+      - name: Generate package manifests
+        run: |
+          set -euo pipefail
+          go run ./script/gen-packaging \
+            --version "${GITHUB_REF_NAME#v}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --checksums dist/checksums.txt \
+            --out dist/packaging
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: dist
+          format: spdx-json
+          output-file: dist/bk.spdx.json
+          upload-artifact: false
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign checksums (keyless)
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes \
+            --output-signature dist/checksums.txt.sig \
+            --output-certificate dist/checksums.txt.pem \
+            dist/checksums.txt
 
       - name: Publish release
         env:
@@ -146,7 +206,7 @@ jobs:
         run: |
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
-          assets=(dist/*.tar.gz dist/*.zip dist/checksums.txt)
+          assets=(dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/checksums.txt dist/checksums.txt.sig dist/checksums.txt.pem dist/bk.spdx.json dist/packaging/*)
           if gh release view "$GITHUB_REF_NAME" --repo "$repo" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --repo "$repo" --clobber
           else

@@ -21,7 +21,7 @@ func NewCmdBrowse(f *cmdutil.Factory) *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			app, err := f.App()
+			app, err := f.AppNoAuth()
 			if err != nil {
 				return err
 			}
@@ -50,6 +50,9 @@ func NewCmdBrowse(f *cmdutil.Factory) *cobra.Command {
 			case commit != "":
 				target = app.RepoHTMLURL(ref) + "/commits/" + commit
 			case pipeline > 0:
+				if err := app.RequireCloud("pipeline browse"); err != nil {
+					return err
+				}
 				target = app.PipelineHTMLURL(ref, pipeline)
 			case branch != "" || len(args) > 0:
 				name := branch

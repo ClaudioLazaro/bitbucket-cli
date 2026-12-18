@@ -38,9 +38,11 @@ func (a *App) PromptText(label string) (string, error) {
 
 var builtinCommands = map[string]bool{
 	"auth": true, "repo": true, "pr": true, "pipeline": true, "workspace": true,
-	"snippet": true, "download": true, "webhook": true, "branch": true,
+	"snippet": true, "download": true, "webhook": true, "branch": true, "commit": true,
 	"ssh-key": true, "gpg-key": true, "search": true, "api": true, "browse": true,
 	"config": true, "alias": true, "completion": true, "version": true, "help": true,
+	"extension": true, "ext": true, "mcp": true, "upgrade": true,
+	"source": true, "tag": true, "deployment": true,
 }
 
 // IsBuiltinCommand reports whether name is a top-level bk command.

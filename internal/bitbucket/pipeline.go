@@ -17,20 +17,23 @@ type RunPipelineInput struct {
 	Variables     map[string]string
 }
 
-var pipelineUUIDPattern = regexp.MustCompile(`^\{?[0-9a-fA-F-]{8,}\}?$`)
+var pipelineUUIDPattern = regexp.MustCompile(`^[0-9a-fA-F-]{8,}$`)
 
 func normalizePipelineUUID(uuid string) (string, error) {
 	uuid = strings.TrimSpace(uuid)
 	if uuid == "" {
 		return "", fmt.Errorf("pipeline UUID is required")
 	}
+	hasOpen := strings.HasPrefix(uuid, "{")
+	hasClose := strings.HasSuffix(uuid, "}")
+	if hasOpen != hasClose {
+		return "", fmt.Errorf("invalid pipeline UUID %q", uuid)
+	}
+	uuid = strings.TrimSuffix(strings.TrimPrefix(uuid, "{"), "}")
 	if !pipelineUUIDPattern.MatchString(uuid) {
 		return "", fmt.Errorf("invalid pipeline UUID %q", uuid)
 	}
-	if !strings.HasPrefix(uuid, "{") {
-		uuid = "{" + uuid + "}"
-	}
-	return uuid, nil
+	return "{" + uuid + "}", nil
 }
 
 func (c *Client) pipelinesPath(owner, slug string) string {
@@ -132,27 +135,121 @@ func (c *Client) ListSteps(ctx context.Context, owner, slug, uuid string) ([]Ste
 	return GetAll[Step](ctx, c, c.pipelinesPath(owner, slug)+"/"+url.PathEscape(uuid)+"/steps", nil, 100)
 }
 
+func (c *Client) stepLogPath(owner, slug, pipelineUUID, stepUUID string) (string, error) {
+	pipelineUUID, err := normalizePipelineUUID(pipelineUUID)
+	if err != nil {
+		return "", err
+	}
+	return c.pipelinesPath(owner, slug) + "/" + url.PathEscape(pipelineUUID) + "/steps/" + url.PathEscape(stepUUID) + "/log", nil
+}
+
 // GetStepLog returns the raw log of one pipeline step.
 func (c *Client) GetStepLog(ctx context.Context, owner, slug, pipelineUUID, stepUUID string) ([]byte, error) {
 	if !c.IsCloud() {
 		return nil, unsupported("pipeline logs")
 	}
-	pipelineUUID, err := normalizePipelineUUID(pipelineUUID)
+	path, err := c.stepLogPath(owner, slug, pipelineUUID, stepUUID)
 	if err != nil {
 		return nil, err
 	}
-	path := c.pipelinesPath(owner, slug) + "/" + url.PathEscape(pipelineUUID) + "/steps/" + url.PathEscape(stepUUID) + "/log"
 	return c.GetRaw(ctx, path, nil, "text/plain")
 }
 
-// StreamStepLog writes the raw log of one step to w.
+// StreamStepLog streams the raw log of one step to w without buffering it in
+// memory.
 func (c *Client) StreamStepLog(ctx context.Context, w io.Writer, owner, slug, pipelineUUID, stepUUID string) error {
-	data, err := c.GetStepLog(ctx, owner, slug, pipelineUUID, stepUUID)
+	if !c.IsCloud() {
+		return unsupported("pipeline logs")
+	}
+	path, err := c.stepLogPath(owner, slug, pipelineUUID, stepUUID)
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(data)
-	return err
+	return c.GetRawTo(ctx, path, nil, "text/plain", w)
+}
+
+type skipWriter struct {
+	w       io.Writer
+	skip    int64
+	written int64
+}
+
+func (s *skipWriter) Write(p []byte) (int, error) {
+	original := len(p)
+	if s.skip > 0 {
+		if int64(len(p)) <= s.skip {
+			s.skip -= int64(len(p))
+			return original, nil
+		}
+		p = p[s.skip:]
+		s.skip = 0
+	}
+	if len(p) == 0 {
+		return original, nil
+	}
+	n, err := s.w.Write(p)
+	s.written += int64(n)
+	if err != nil {
+		return original, err
+	}
+	if n != len(p) {
+		return original - (len(p) - n), io.ErrShortWrite
+	}
+	return original, nil
+}
+
+// StreamStepLogFrom streams a step log to w, discarding the first skip bytes
+// that the caller already wrote. It does not buffer the log in memory.
+func (c *Client) StreamStepLogFrom(ctx context.Context, w io.Writer, owner, slug, pipelineUUID, stepUUID string, skip int64) (int64, error) {
+	if !c.IsCloud() {
+		return 0, unsupported("pipeline logs")
+	}
+	path, err := c.stepLogPath(owner, slug, pipelineUUID, stepUUID)
+	if err != nil {
+		return 0, err
+	}
+	if skip < 0 {
+		skip = 0
+	}
+	sw := &skipWriter{w: w, skip: skip}
+	if err := c.GetRawTo(ctx, path, nil, "text/plain", sw); err != nil {
+		return sw.written, err
+	}
+	return sw.written, nil
+}
+
+// FindPipelineByBuildNumber walks the pipeline history until it finds the run
+// with the given build number. It is not limited to the most recent page.
+func (c *Client) FindPipelineByBuildNumber(ctx context.Context, owner, slug string, buildNumber int) (*Pipeline, error) {
+	if !c.IsCloud() {
+		return nil, unsupported("pipeline view")
+	}
+	if buildNumber <= 0 {
+		return nil, fmt.Errorf("invalid pipeline build number %d", buildNumber)
+	}
+	nextURL := ""
+	for pageNo := 0; pageNo < maxPages; pageNo++ {
+		path := nextURL
+		var query url.Values
+		if path == "" {
+			path = c.pipelinesPath(owner, slug)
+			query = url.Values{"sort": []string{"-created_on"}, "pagelen": []string{"100"}}
+		}
+		var page Page[Pipeline]
+		if err := c.Get(ctx, path, query, &page); err != nil {
+			return nil, err
+		}
+		for i := range page.Values {
+			if page.Values[i].BuildNumber == buildNumber {
+				return &page.Values[i], nil
+			}
+		}
+		if page.Next == "" {
+			break
+		}
+		nextURL = page.Next
+	}
+	return nil, fmt.Errorf("pipeline build %d not found", buildNumber)
 }
 
 // ListPipelineVariables lists repository-level pipeline variables.

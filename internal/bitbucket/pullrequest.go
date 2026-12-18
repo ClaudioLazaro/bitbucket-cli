@@ -1,8 +1,12 @@
 package bitbucket
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"strings"
 )
@@ -30,7 +34,7 @@ func (c *Client) prItemPath(owner, slug string, id int) string {
 // ListPullRequests lists pull requests. Callers pass state and q filters.
 func (c *Client) ListPullRequests(ctx context.Context, owner, slug string, q url.Values, limit int) ([]PullRequest, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("pull request list")
+		return c.dcListPullRequests(ctx, owner, slug, q, limit)
 	}
 	return GetAll[PullRequest](ctx, c, c.prPath(owner, slug), q, limit)
 }
@@ -38,7 +42,7 @@ func (c *Client) ListPullRequests(ctx context.Context, owner, slug string, q url
 // GetPullRequest fetches one pull request.
 func (c *Client) GetPullRequest(ctx context.Context, owner, slug string, id int) (*PullRequest, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("pull request view")
+		return c.dcGetPullRequest(ctx, owner, slug, id)
 	}
 	var pr PullRequest
 	if err := c.Get(ctx, c.prItemPath(owner, slug, id), nil, &pr); err != nil {
@@ -85,36 +89,50 @@ func (c *Client) FindOpenPullRequestBetween(ctx context.Context, owner, slug, so
 	return &prs[0], nil
 }
 
-// UpdatePullRequestInput holds the fields changed by UpdatePullRequest. Empty
-// strings and a nil Reviewers slice are left untouched.
+// UpdatePullRequestInput holds the fields changed by UpdatePullRequest. Nil
+// pointers leave a field untouched; pointer values (including empty strings
+// and slices) are sent explicitly so callers can clear them.
 type UpdatePullRequestInput struct {
-	Title             string
-	Description       string
-	CloseSourceBranch bool
-	Reviewers         []string
+	Title             *string
+	Description       *string
+	DestinationBranch *string
+	CloseSourceBranch *bool
+	Draft             *bool
+	Reviewers         *[]string
 }
 
 // UpdatePullRequest edits an existing pull request.
 func (c *Client) UpdatePullRequest(ctx context.Context, owner, slug string, id int, in UpdatePullRequestInput) (*PullRequest, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("pull request update")
+		return c.dcUpdatePullRequest(ctx, owner, slug, id, in)
 	}
 	body := map[string]any{}
-	if in.Title != "" {
-		body["title"] = in.Title
+	if in.Title != nil {
+		body["title"] = *in.Title
 	}
-	if in.Description != "" {
-		body["description"] = in.Description
+	if in.Description != nil {
+		body["description"] = *in.Description
 	}
-	if in.CloseSourceBranch {
-		body["close_source_branch"] = true
+	if in.DestinationBranch != nil {
+		body["destination"] = map[string]any{
+			"branch": map[string]string{"name": *in.DestinationBranch},
+		}
+	}
+	if in.CloseSourceBranch != nil {
+		body["close_source_branch"] = *in.CloseSourceBranch
+	}
+	if in.Draft != nil {
+		body["draft"] = *in.Draft
 	}
 	if in.Reviewers != nil {
-		reviewers := make([]map[string]string, 0, len(in.Reviewers))
-		for _, uuid := range in.Reviewers {
+		reviewers := make([]map[string]string, 0, len(*in.Reviewers))
+		for _, uuid := range *in.Reviewers {
 			reviewers = append(reviewers, map[string]string{"uuid": uuid})
 		}
 		body["reviewers"] = reviewers
+	}
+	if len(body) == 0 {
+		return c.GetPullRequest(ctx, owner, slug, id)
 	}
 	var pr PullRequest
 	if err := c.Send(ctx, "PUT", c.prItemPath(owner, slug, id), body, &pr); err != nil {
@@ -126,7 +144,7 @@ func (c *Client) UpdatePullRequest(ctx context.Context, owner, slug string, id i
 // CreatePullRequest opens a pull request.
 func (c *Client) CreatePullRequest(ctx context.Context, owner, slug string, in CreatePullRequestInput) (*PullRequest, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("pull request create")
+		return c.dcCreatePullRequest(ctx, owner, slug, in)
 	}
 	body := map[string]any{
 		"title": in.Title,
@@ -163,7 +181,7 @@ func (c *Client) CreatePullRequest(ctx context.Context, owner, slug string, in C
 // MergePullRequest merges a pull request.
 func (c *Client) MergePullRequest(ctx context.Context, owner, slug string, id int, strategy, message string, closeSourceBranch bool) (*PullRequest, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("pull request merge")
+		return c.dcMergePullRequest(ctx, owner, slug, id, strategy, message, closeSourceBranch)
 	}
 	body := map[string]any{}
 	if strategy != "" {
@@ -175,9 +193,25 @@ func (c *Client) MergePullRequest(ctx context.Context, owner, slug string, id in
 	if closeSourceBranch {
 		body["close_source_branch"] = true
 	}
-	var pr PullRequest
-	if err := c.Send(ctx, "POST", c.prItemPath(owner, slug, id)+"/merge", body, &pr); err != nil {
+	payload, err := json.Marshal(body)
+	if err != nil {
 		return nil, err
+	}
+	resp, data, err := c.Do(ctx, "POST", c.prItemPath(owner, slug, id)+"/merge", payload, "application/json", nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil && resp.StatusCode == http.StatusAccepted {
+		// The destination branch uses a merge queue: the pull request is
+		// queued rather than merged immediately.
+		return &PullRequest{ID: id, State: "OPEN", Queued: true}, nil
+	}
+	var pr PullRequest
+	if err := decodeJSON(data, &pr); err != nil {
+		return nil, err
+	}
+	if pr.ID == 0 {
+		pr.ID = id
 	}
 	return &pr, nil
 }
@@ -186,7 +220,7 @@ func (c *Client) MergePullRequest(ctx context.Context, owner, slug string, id in
 // accept a reason, so callers that want one should post a comment.
 func (c *Client) DeclinePullRequest(ctx context.Context, owner, slug string, id int) (*PullRequest, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("pull request decline")
+		return c.dcDeclinePullRequest(ctx, owner, slug, id)
 	}
 	var pr PullRequest
 	if err := c.Send(ctx, "POST", c.prItemPath(owner, slug, id)+"/decline", nil, &pr); err != nil {
@@ -198,6 +232,9 @@ func (c *Client) DeclinePullRequest(ctx context.Context, owner, slug string, id 
 // SetPullRequestState reopens a pull request.
 func (c *Client) SetPullRequestState(ctx context.Context, owner, slug string, id int, state string) (*PullRequest, error) {
 	if !c.IsCloud() {
+		if strings.EqualFold(state, "OPEN") {
+			return c.dcReopenPullRequest(ctx, owner, slug, id)
+		}
 		return nil, unsupported("pull request state change")
 	}
 	var pr PullRequest
@@ -212,7 +249,7 @@ func (c *Client) SetPullRequestState(ctx context.Context, owner, slug string, id
 // change request for a pull request.
 func (c *Client) SetReviewAction(ctx context.Context, owner, slug string, id int, action string, enabled bool) error {
 	if !c.IsCloud() {
-		return unsupported("pull request review")
+		return c.dcSetReviewAction(ctx, owner, slug, id, action, enabled)
 	}
 	method := "POST"
 	if !enabled {
@@ -224,17 +261,26 @@ func (c *Client) SetReviewAction(ctx context.Context, owner, slug string, id int
 // ListComments lists pull request comments.
 func (c *Client) ListComments(ctx context.Context, owner, slug string, id int, limit int) ([]Comment, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("pull request comments")
+		return c.dcListComments(ctx, owner, slug, id, limit)
 	}
 	return GetAll[Comment](ctx, c, c.prItemPath(owner, slug, id)+"/comments", nil, limit)
 }
 
 // AddComment posts a raw comment on a pull request.
 func (c *Client) AddComment(ctx context.Context, owner, slug string, id int, body string) (*Comment, error) {
+	return c.AddCommentReply(ctx, owner, slug, id, 0, body)
+}
+
+// AddCommentReply posts a comment on a pull request, optionally answering the
+// comment with parentID.
+func (c *Client) AddCommentReply(ctx context.Context, owner, slug string, id, parentID int, body string) (*Comment, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("pull request comment")
+		return c.dcAddCommentReply(ctx, owner, slug, id, parentID, body)
 	}
 	payload := map[string]any{"content": map[string]string{"raw": body}}
+	if parentID > 0 {
+		payload["parent"] = map[string]any{"id": parentID}
+	}
 	var comment Comment
 	path := c.prItemPath(owner, slug, id) + "/comments"
 	if err := c.Send(ctx, "POST", path, payload, &comment); err != nil {
@@ -246,9 +292,21 @@ func (c *Client) AddComment(ctx context.Context, owner, slug string, id int, bod
 // GetPullRequestDiff returns the unified diff for a pull request.
 func (c *Client) GetPullRequestDiff(ctx context.Context, owner, slug string, id int) ([]byte, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("pull request diff")
+		var buf bytes.Buffer
+		if err := c.dcPRDiffTo(ctx, &buf, owner, slug, id); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
 	}
 	return c.GetRaw(ctx, c.prItemPath(owner, slug, id)+"/diff", nil, "text/plain")
+}
+
+// StreamPullRequestDiff streams the unified diff for a pull request to w.
+func (c *Client) StreamPullRequestDiff(ctx context.Context, w io.Writer, owner, slug string, id int) error {
+	if !c.IsCloud() {
+		return c.dcPRDiffTo(ctx, w, owner, slug, id)
+	}
+	return c.GetRawTo(ctx, c.prItemPath(owner, slug, id)+"/diff", nil, "text/plain", w)
 }
 
 // ListPullRequestStatuses lists build statuses for the pull request head.
@@ -262,7 +320,7 @@ func (c *Client) ListPullRequestStatuses(ctx context.Context, owner, slug string
 // ListPullRequestCommits lists commits in a pull request.
 func (c *Client) ListPullRequestCommits(ctx context.Context, owner, slug string, id int, limit int) ([]Commit, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("pull request commits")
+		return c.dcListPRCommits(ctx, owner, slug, id, limit)
 	}
 	return GetAll[Commit](ctx, c, c.prItemPath(owner, slug, id)+"/commits", nil, limit)
 }
@@ -280,7 +338,10 @@ func (c *Client) ResolveUserUUID(ctx context.Context, user string) (string, erro
 		return me.UUID, nil
 	}
 	if !c.IsCloud() {
-		return "", unsupported("user lookup")
+		if user == "@me" || user == "me" {
+			return "", fmt.Errorf("@me cannot be resolved on Data Center hosts; pass a username")
+		}
+		return user, nil
 	}
 	var account Account
 	if err := c.Get(ctx, "/users/"+url.PathEscape(user), nil, &account); err != nil {
@@ -290,4 +351,40 @@ func (c *Client) ResolveUserUUID(ctx context.Context, user string) (string, erro
 		return "", fmt.Errorf("user %q has no UUID", user)
 	}
 	return account.UUID, nil
+}
+
+// UpdatePullRequestComment edits a pull request comment.
+func (c *Client) UpdatePullRequestComment(ctx context.Context, owner, slug string, prID, commentID int, body string) (*Comment, error) {
+	if !c.IsCloud() {
+		return nil, unsupported("pull request comment edit")
+	}
+	payload := map[string]any{"content": map[string]string{"raw": body}}
+	var comment Comment
+	path := fmt.Sprintf("%s/comments/%d", c.prItemPath(owner, slug, prID), commentID)
+	if err := c.Send(ctx, "PUT", path, payload, &comment); err != nil {
+		return nil, err
+	}
+	return &comment, nil
+}
+
+// DeletePullRequestComment removes a pull request comment.
+func (c *Client) DeletePullRequestComment(ctx context.Context, owner, slug string, prID, commentID int) error {
+	if !c.IsCloud() {
+		return unsupported("pull request comment delete")
+	}
+	path := fmt.Sprintf("%s/comments/%d", c.prItemPath(owner, slug, prID), commentID)
+	return c.Send(ctx, "DELETE", path, nil, nil)
+}
+
+// SetPullRequestCommentResolved resolves or reopens a comment thread.
+func (c *Client) SetPullRequestCommentResolved(ctx context.Context, owner, slug string, prID, commentID int, resolved bool) error {
+	if !c.IsCloud() {
+		return unsupported("pull request comment resolve")
+	}
+	method := "POST"
+	if !resolved {
+		method = "DELETE"
+	}
+	path := fmt.Sprintf("%s/comments/%d/resolve", c.prItemPath(owner, slug, prID), commentID)
+	return c.Send(ctx, method, path, nil, nil)
 }

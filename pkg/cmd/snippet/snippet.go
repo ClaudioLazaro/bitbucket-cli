@@ -2,6 +2,7 @@
 package snippet
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,7 +43,7 @@ func newCmdList(f *cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ws, err := resolveWorkspace(app, workspace)
+			ws, err := resolveWorkspace(cmd.Context(), app, workspace)
 			if err != nil {
 				return err
 			}
@@ -53,6 +54,10 @@ func newCmdList(f *cmdutil.Factory) *cobra.Command {
 			if out.IsJSON() {
 				return out.Print(app.IO.Out, snippets)
 			}
+			if len(snippets) == 0 {
+				fmt.Fprintln(app.IO.Out, "No snippets found.")
+				return nil
+			}
 			t := tableprinter.New(app.IO).Header("ID", "TITLE", "PRIVATE", "UPDATED")
 			for _, snippet := range snippets {
 				t.AddRow(snippet.ID.String(), text.Truncate(snippet.Title, 60), strconv.FormatBool(snippet.IsPrivate), text.RelativeTime(snippet.UpdatedOn))
@@ -60,8 +65,9 @@ func newCmdList(f *cmdutil.Factory) *cobra.Command {
 			return t.Render()
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.Snippet{})...)
 	cmd.Flags().StringVarP(&workspace, "workspace", "w", "", "Workspace slug")
+	_ = cmd.RegisterFlagCompletionFunc("workspace", cmdutil.CompleteWorkspaces(f))
 	cmd.Flags().StringVar(&role, "role", "", "Filter by role: owner, contributor, member")
 	cmd.Flags().IntVarP(&limit, "limit", "L", 30, "Maximum number of snippets (0 for all)")
 	return cmd
@@ -80,7 +86,7 @@ func newCmdView(f *cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ws, err := resolveWorkspace(app, workspace)
+			ws, err := resolveWorkspace(cmd.Context(), app, workspace)
 			if err != nil {
 				return err
 			}
@@ -116,8 +122,9 @@ func newCmdView(f *cmdutil.Factory) *cobra.Command {
 			return nil
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.Snippet{})...)
 	cmd.Flags().StringVarP(&workspace, "workspace", "w", "", "Workspace slug")
+	_ = cmd.RegisterFlagCompletionFunc("workspace", cmdutil.CompleteWorkspaces(f))
 	return cmd
 }
 
@@ -136,7 +143,7 @@ func newCmdCreate(f *cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ws, err := resolveWorkspace(app, workspace)
+			ws, err := resolveWorkspace(cmd.Context(), app, workspace)
 			if err != nil {
 				return err
 			}
@@ -177,8 +184,9 @@ func newCmdCreate(f *cmdutil.Factory) *cobra.Command {
 			return nil
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.Snippet{})...)
 	cmd.Flags().StringVarP(&workspace, "workspace", "w", "", "Workspace slug")
+	_ = cmd.RegisterFlagCompletionFunc("workspace", cmdutil.CompleteWorkspaces(f))
 	cmd.Flags().StringVarP(&title, "title", "t", "", "Snippet title")
 	cmd.Flags().StringArrayVarP(&files, "file", "f", nil, "File to include (PATH or NAME=PATH, repeatable)")
 	cmd.Flags().BoolVar(&private, "private", false, "Create a private snippet")
@@ -196,7 +204,7 @@ func newCmdClone(f *cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ws, err := resolveWorkspace(app, workspace)
+			ws, err := resolveWorkspace(cmd.Context(), app, workspace)
 			if err != nil {
 				return err
 			}
@@ -213,6 +221,7 @@ func newCmdClone(f *cmdutil.Factory) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVarP(&workspace, "workspace", "w", "", "Workspace slug")
+	_ = cmd.RegisterFlagCompletionFunc("workspace", cmdutil.CompleteWorkspaces(f))
 	return cmd
 }
 
@@ -228,7 +237,7 @@ func newCmdDelete(f *cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ws, err := resolveWorkspace(app, workspace)
+			ws, err := resolveWorkspace(cmd.Context(), app, workspace)
 			if err != nil {
 				return err
 			}
@@ -243,18 +252,17 @@ func newCmdDelete(f *cmdutil.Factory) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVarP(&workspace, "workspace", "w", "", "Workspace slug")
+	_ = cmd.RegisterFlagCompletionFunc("workspace", cmdutil.CompleteWorkspaces(f))
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion")
 	return cmd
 }
 
-func resolveWorkspace(app *cmdutil.App, override string) (string, error) {
-	if override != "" {
-		return override, nil
+func resolveWorkspace(ctx context.Context, app *cmdutil.App, override string) (string, error) {
+	ws, err := app.ResolveWorkspace(ctx, override)
+	if err != nil {
+		return "", fmt.Errorf("%w (use --workspace or run inside a repository)", err)
 	}
-	if app.Settings.Workspace != "" {
-		return app.Settings.Workspace, nil
-	}
-	return "", fmt.Errorf("workspace is required: pass --workspace")
+	return ws, nil
 }
 
 func parseFileSpec(spec string) (name, path string) {

@@ -8,7 +8,7 @@ LDFLAGS := -s -w \
 	-X github.com/ClaudioLazaro/bitbucket-cli/internal/build.Commit=$(COMMIT) \
 	-X github.com/ClaudioLazaro/bitbucket-cli/internal/build.Date=$(DATE)
 
-.PHONY: build test lint fmt vet install clean docs
+.PHONY: build test test-race lint fmt vet install clean docs
 
 build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/bk
@@ -18,6 +18,9 @@ docs:
 
 test:
 	go test ./...
+
+test-race:
+	go test -race ./...
 
 lint:
 	@unformatted="$$(gofmt -l .)"; \

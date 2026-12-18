@@ -24,6 +24,8 @@ type IOStreams struct {
 	stderrTTY bool
 	color     bool
 	width     int
+
+	reader *bufio.Reader
 }
 
 // System returns streams bound to the process standard file descriptors.
@@ -90,13 +92,21 @@ func (s *IOStreams) TerminalWidth() int {
 // SetTerminalWidth overrides the detected terminal width.
 func (s *IOStreams) SetTerminalWidth(width int) { s.width = width }
 
+// bufferedReader returns a single reader shared by every prompt so buffered
+// bytes from one read are not lost before the next prompt.
+func (s *IOStreams) bufferedReader() *bufio.Reader {
+	if s.reader == nil {
+		s.reader = bufio.NewReader(s.In)
+	}
+	return s.reader
+}
+
 // ReadLine writes prompt to standard error and reads one line from standard input.
 func (s *IOStreams) ReadLine(prompt string) (string, error) {
 	if prompt != "" {
 		fmt.Fprint(s.ErrOut, prompt)
 	}
-	r := bufio.NewReader(io.LimitReader(s.In, 1<<20))
-	line, err := r.ReadString('\n')
+	line, err := s.bufferedReader().ReadString('\n')
 	if err != nil && err != io.EOF {
 		return "", err
 	}
@@ -117,7 +127,7 @@ func (s *IOStreams) ReadPassword(prompt string) (string, error) {
 		}
 		return strings.TrimRight(string(b), "\r\n"), nil
 	}
-	line, err := bufio.NewReader(io.LimitReader(s.In, 1<<20)).ReadString('\n')
+	line, err := s.bufferedReader().ReadString('\n')
 	if err != nil && err != io.EOF {
 		return "", err
 	}

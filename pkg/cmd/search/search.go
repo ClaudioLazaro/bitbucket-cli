@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/ClaudioLazaro/bitbucket-cli/internal/bitbucket"
 	"github.com/ClaudioLazaro/bitbucket-cli/internal/cmdutil"
 	"github.com/ClaudioLazaro/bitbucket-cli/internal/tableprinter"
 	"github.com/ClaudioLazaro/bitbucket-cli/internal/text"
@@ -43,12 +44,9 @@ November 2026. Data Center has no equivalent public API.`,
 			if err := app.RequireCloud("code search"); err != nil {
 				return err
 			}
-			ws := workspace
-			if ws == "" {
-				ws = app.Settings.Workspace
-			}
-			if ws == "" {
-				return fmt.Errorf("workspace is required: pass --workspace")
+			ws, err := app.ResolveWorkspace(cmd.Context(), workspace)
+			if err != nil {
+				return err
 			}
 			query := strings.Join(args, " ")
 			fmt.Fprintln(app.IO.ErrOut, "Warning: Atlassian announced the deprecation of this code search endpoint for November 2026.")
@@ -59,6 +57,10 @@ November 2026. Data Center has no equivalent public API.`,
 			if out.IsJSON() {
 				return out.Print(app.IO.Out, results)
 			}
+			if len(results) == 0 {
+				fmt.Fprintln(app.IO.Out, "No results found.")
+				return nil
+			}
 			t := tableprinter.New(app.IO).Header("PATH", "LINE", "TEXT")
 			for _, result := range results {
 				t.AddRow(text.Truncate(result.File.Path, 60), strconv.Itoa(result.LineNumber()), text.Truncate(result.Line(), 80))
@@ -66,8 +68,9 @@ November 2026. Data Center has no equivalent public API.`,
 			return t.Render()
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.SearchResult{})...)
 	cmd.Flags().StringVarP(&workspace, "workspace", "w", "", "Workspace slug")
+	_ = cmd.RegisterFlagCompletionFunc("workspace", cmdutil.CompleteWorkspaces(f))
 	cmd.Flags().IntVarP(&limit, "limit", "L", 30, "Maximum number of results (0 for all)")
 	return cmd
 }

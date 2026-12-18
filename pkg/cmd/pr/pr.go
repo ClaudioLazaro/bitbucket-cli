@@ -2,6 +2,7 @@
 package pr
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -24,12 +26,15 @@ func NewCmdPR(f *cmdutil.Factory) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pr",
 		Short: "Work with pull requests",
-		Long:  "List, view, create, review, merge, decline, and inspect pull requests.",
+		Long:  "List, view, create, edit, review, merge, decline, and inspect pull requests.",
 	}
 	cmd.AddCommand(
 		newCmdList(f),
 		newCmdView(f),
+		newCmdStatus(f),
 		newCmdCreate(f),
+		newCmdEdit(f),
+		newCmdReady(f),
 		newCmdCheckout(f),
 		newCmdMerge(f),
 		newCmdDecline(f),
@@ -42,12 +47,13 @@ func NewCmdPR(f *cmdutil.Factory) *cobra.Command {
 		newCmdDiff(f),
 		newCmdChecks(f),
 		newCmdCommits(f),
+		newCmdQueue(f),
 	)
 	return cmd
 }
 
 func newCmdList(f *cmdutil.Factory) *cobra.Command {
-	var repoFlag, state, author, reviewer, base, head string
+	var repoFlag, state, author, reviewer, base, head, search string
 	var limit int
 	var web bool
 	var out *cmdutil.OutputFlags
@@ -101,6 +107,9 @@ func newCmdList(f *cmdutil.Factory) *cobra.Command {
 			if head != "" {
 				clauses = append(clauses, fmt.Sprintf(`source.branch.name="%s"`, escapeQueryValue(head)))
 			}
+			if search != "" {
+				clauses = append(clauses, fmt.Sprintf(`title ~ "%s"`, escapeQueryValue(search)))
+			}
 			if len(clauses) > 0 {
 				q.Set("q", strings.Join(clauses, " AND "))
 			}
@@ -110,6 +119,10 @@ func newCmdList(f *cmdutil.Factory) *cobra.Command {
 			}
 			if out.IsJSON() {
 				return out.Print(app.IO.Out, prs)
+			}
+			if len(prs) == 0 {
+				fmt.Fprintln(app.IO.Out, "No pull requests found.")
+				return nil
 			}
 			t := tableprinter.New(app.IO).Header("ID", "TITLE", "BRANCH", "STATE", "AUTHOR", "UPDATED")
 			for _, pr := range prs {
@@ -125,15 +138,18 @@ func newCmdList(f *cmdutil.Factory) *cobra.Command {
 			return t.Render()
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.PullRequest{})...)
 	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
 	cmd.Flags().StringVar(&state, "state", "open", "Filter by state: open, merged, declined, all")
 	cmd.Flags().StringVarP(&author, "author", "a", "", "Filter by author (@me or username)")
 	cmd.Flags().StringVar(&reviewer, "reviewer", "", "Filter by reviewer (@me or username)")
 	cmd.Flags().StringVarP(&base, "base", "B", "", "Filter by destination branch")
 	cmd.Flags().StringVarP(&head, "head", "H", "", "Filter by source branch")
+	cmd.Flags().StringVarP(&search, "search", "S", "", "Filter by title text")
 	cmd.Flags().IntVarP(&limit, "limit", "L", 30, "Maximum number of pull requests (0 for all)")
 	cmd.Flags().BoolVarP(&web, "web", "w", false, "Open the pull request list in a browser")
+	_ = cmd.RegisterFlagCompletionFunc("base", cmdutil.CompleteBranches(f, &repoFlag))
+	_ = cmd.RegisterFlagCompletionFunc("head", cmdutil.CompleteBranches(f, &repoFlag))
 	return cmd
 }
 
@@ -177,34 +193,39 @@ func newCmdView(f *cmdutil.Factory) *cobra.Command {
 				}{PullRequest: pr, Comments: comments})
 			}
 
-			cs := app.IO.ColorScheme()
-			fmt.Fprintf(app.IO.Out, "%s #%d %s\n", cs.Magenta("pull request"), pr.ID, cs.Bold(pr.Title))
-			meta := []string{
-				strings.ToLower(pr.State),
-				pr.Author.Label(),
-				pr.SourceBranch() + " -> " + pr.DestinationBranch(),
-				text.RelativeTime(pr.UpdatedOn),
-			}
-			fmt.Fprintln(app.IO.Out, strings.Join(nonEmpty(meta), " | "))
-			fmt.Fprintln(app.IO.Out, pullRequestURL(app, ref, pr))
-			if body := strings.TrimSpace(pr.Body()); body != "" {
-				fmt.Fprintln(app.IO.Out)
-				fmt.Fprintln(app.IO.Out, body)
-			}
-			if withComments {
-				fmt.Fprintf(app.IO.Out, "\nComments (%d)\n", len(comments))
-				for _, comment := range comments {
-					if comment.Deleted {
-						continue
-					}
-					fmt.Fprintf(app.IO.Out, "\n%s commented %s\n", comment.User.Label(), text.RelativeTime(comment.CreatedOn))
-					fmt.Fprintln(app.IO.Out, text.Indent(strings.TrimSpace(comment.Content.Raw), "  "))
+			return app.WithPager(ctx, func() error {
+				cs := app.IO.ColorScheme()
+				fmt.Fprintf(app.IO.Out, "%s #%d %s\n", cs.Magenta("pull request"), pr.ID, cs.Bold(pr.Title))
+				meta := []string{
+					strings.ToLower(pr.State),
+					pr.Author.Label(),
+					pr.SourceBranch() + " -> " + pr.DestinationBranch(),
+					text.RelativeTime(pr.UpdatedOn),
 				}
-			}
-			return nil
+				fmt.Fprintln(app.IO.Out, strings.Join(nonEmpty(meta), " | "))
+				fmt.Fprintln(app.IO.Out, pullRequestURL(app, ref, pr))
+				if body := strings.TrimSpace(pr.Body()); body != "" {
+					fmt.Fprintln(app.IO.Out)
+					fmt.Fprintln(app.IO.Out, formatMarkdown(app, body))
+				}
+				if withComments {
+					fmt.Fprintf(app.IO.Out, "\nComments (%d)\n", len(comments))
+					for _, comment := range comments {
+						if comment.Deleted {
+							continue
+						}
+						fmt.Fprintf(app.IO.Out, "\n%s commented %s\n", comment.User.Label(), text.RelativeTime(comment.CreatedOn))
+						fmt.Fprintln(app.IO.Out, text.Indent(formatMarkdown(app, strings.TrimSpace(comment.Content.Raw)), "  "))
+					}
+				}
+				return nil
+			})
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(struct {
+		*bitbucket.PullRequest
+		Comments []bitbucket.Comment `json:"comments,omitempty"`
+	}{})...)
 	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
 	cmd.Flags().BoolVarP(&web, "web", "w", false, "Open the pull request in a browser")
 	cmd.Flags().BoolVarP(&withComments, "comments", "c", false, "Include comments")
@@ -212,9 +233,284 @@ func newCmdView(f *cmdutil.Factory) *cobra.Command {
 	return cmd
 }
 
+func newCmdStatus(f *cmdutil.Factory) *cobra.Command {
+	var repoFlag string
+	var limit int
+	var out *cmdutil.OutputFlags
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Show pull requests relevant to you",
+		Long:  "Show the open pull request for the current branch, pull requests you authored, and pull requests awaiting your review.",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			app, err := f.App()
+			if err != nil {
+				return err
+			}
+			if err := app.RequireCloud("pull request status"); err != nil {
+				return err
+			}
+			ref, err := app.ResolveRepo(ctx, repoFlag)
+			if err != nil {
+				return err
+			}
+			result := struct {
+				CurrentBranch   *bitbucket.PullRequest  `json:"currentBranch,omitempty"`
+				CreatedByYou    []bitbucket.PullRequest `json:"createdByYou"`
+				ReviewRequested []bitbucket.PullRequest `json:"reviewRequested"`
+			}{
+				CreatedByYou:    []bitbucket.PullRequest{},
+				ReviewRequested: []bitbucket.PullRequest{},
+			}
+
+			if branch, err := git.CurrentBranch(ctx); err == nil {
+				q := url.Values{
+					"state": []string{"OPEN"},
+					"q":     []string{fmt.Sprintf(`source.branch.name="%s"`, escapeQueryValue(branch))},
+				}
+				prs, err := app.Client.ListPullRequests(ctx, ref.Owner, ref.Slug, q, 1)
+				if err != nil {
+					return err
+				}
+				if len(prs) > 0 {
+					result.CurrentBranch = &prs[0]
+				}
+			}
+
+			me, err := app.Client.ResolveUserUUID(ctx, "@me")
+			if err != nil {
+				return fmt.Errorf("resolve your account: %w", err)
+			}
+			authored, err := app.Client.ListPullRequests(ctx, ref.Owner, ref.Slug, url.Values{
+				"state": []string{"OPEN"},
+				"q":     []string{fmt.Sprintf(`author.uuid="%s"`, escapeQueryValue(me))},
+			}, limit)
+			if err != nil {
+				return err
+			}
+			reviewed, err := app.Client.ListPullRequests(ctx, ref.Owner, ref.Slug, url.Values{
+				"state": []string{"OPEN"},
+				"q":     []string{fmt.Sprintf(`reviewers.uuid="%s"`, escapeQueryValue(me))},
+			}, limit)
+			if err != nil {
+				return err
+			}
+			if authored != nil {
+				result.CreatedByYou = authored
+			}
+			if reviewed != nil {
+				result.ReviewRequested = reviewed
+			}
+
+			if out.IsJSON() {
+				return out.Print(app.IO.Out, result)
+			}
+
+			cs := app.IO.ColorScheme()
+			if result.CurrentBranch != nil {
+				fmt.Fprintln(app.IO.Out, cs.Bold("Current branch"))
+				renderStatusTable(app, []bitbucket.PullRequest{*result.CurrentBranch})
+				fmt.Fprintln(app.IO.Out)
+			} else {
+				fmt.Fprintln(app.IO.Out, "There is no open pull request for the current branch.")
+				fmt.Fprintln(app.IO.Out)
+			}
+			fmt.Fprintln(app.IO.Out, cs.Bold("Created by you"))
+			if len(authored) == 0 {
+				fmt.Fprintln(app.IO.Out, "  You have no open pull requests.")
+			} else {
+				renderStatusTable(app, authored)
+			}
+			fmt.Fprintln(app.IO.Out)
+			fmt.Fprintln(app.IO.Out, cs.Bold("Review requested"))
+			if len(reviewed) == 0 {
+				fmt.Fprintln(app.IO.Out, "  No pull requests are awaiting your review.")
+			} else {
+				renderStatusTable(app, reviewed)
+			}
+			return nil
+		},
+	}
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(struct {
+		CurrentBranch   *bitbucket.PullRequest  `json:"currentBranch,omitempty"`
+		CreatedByYou    []bitbucket.PullRequest `json:"createdByYou"`
+		ReviewRequested []bitbucket.PullRequest `json:"reviewRequested"`
+	}{})...)
+	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
+	cmd.Flags().IntVarP(&limit, "limit", "L", 30, "Maximum number of pull requests per section (0 for all)")
+	return cmd
+}
+
+func renderStatusTable(app *cmdutil.App, prs []bitbucket.PullRequest) {
+	t := tableprinter.New(app.IO).Header("ID", "TITLE", "BRANCH", "STATE")
+	for _, pr := range prs {
+		t.AddRow(
+			strconv.Itoa(pr.ID),
+			text.Truncate(pr.Title, 60),
+			text.Truncate(pr.SourceBranch(), 30),
+			strings.ToLower(pr.State),
+		)
+	}
+	_ = t.Render()
+}
+
+func newCmdEdit(f *cmdutil.Factory) *cobra.Command {
+	var repoFlag, title, body, bodyFile, base string
+	var editor, draft, ready bool
+	var reviewers []string
+	var out *cmdutil.OutputFlags
+	cmd := &cobra.Command{
+		Use:   "edit [ID]",
+		Short: "Edit a pull request",
+		Long:  "Change a pull request's title, description, base branch, reviewers, or draft state.",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			app, err := f.App()
+			if err != nil {
+				return err
+			}
+			ref, err := app.ResolveRepo(ctx, repoFlag)
+			if err != nil {
+				return err
+			}
+			if draft && ready {
+				return fmt.Errorf("--draft and --ready are mutually exclusive")
+			}
+			id, pr, err := resolvePullRequest(ctx, app, ref, firstArg(args))
+			if err != nil {
+				return err
+			}
+
+			in := bitbucket.UpdatePullRequestInput{}
+			if cmd.Flags().Changed("title") {
+				value := strings.TrimSpace(title)
+				if value == "" {
+					return fmt.Errorf("title cannot be empty")
+				}
+				in.Title = &value
+			}
+			if bodyFile != "" {
+				value, err := readBody(bodyFile, app.IO.In)
+				if err != nil {
+					return err
+				}
+				in.Description = &value
+			} else if cmd.Flags().Changed("body") {
+				value := body
+				in.Description = &value
+			}
+			if cmd.Flags().Changed("base") {
+				value := strings.TrimSpace(base)
+				if value == "" {
+					return fmt.Errorf("--base cannot be empty")
+				}
+				in.DestinationBranch = &value
+			}
+			if cmd.Flags().Changed("draft") || cmd.Flags().Changed("ready") {
+				value := draft && !ready
+				in.Draft = &value
+			}
+			if len(reviewers) > 0 {
+				uuids := make([]string, 0, len(reviewers))
+				for _, reviewer := range reviewers {
+					uuid, err := app.Client.ResolveUserUUID(ctx, reviewer)
+					if err != nil {
+						return fmt.Errorf("resolve reviewer %q: %w", reviewer, err)
+					}
+					uuids = append(uuids, uuid)
+				}
+				in.Reviewers = &uuids
+			}
+			if editor {
+				initial := pr.Title
+				if current := strings.TrimSpace(pr.Body()); current != "" {
+					initial += "\n\n" + current
+				}
+				edited, err := app.EditText(ctx, initial)
+				if err != nil {
+					return err
+				}
+				newTitle, newBody := parsePullRequestTemplate(edited)
+				if newTitle == "" {
+					return fmt.Errorf("title cannot be empty")
+				}
+				if in.Title == nil || *in.Title != newTitle {
+					in.Title = &newTitle
+				}
+				if in.Description == nil || *in.Description != newBody {
+					in.Description = &newBody
+				}
+			}
+			if in.Title == nil && in.Description == nil && in.DestinationBranch == nil && in.Draft == nil && in.Reviewers == nil {
+				return fmt.Errorf("nothing to update: pass --title, --body, --base, --draft, --ready, --reviewer, or --editor")
+			}
+			updated, err := app.Client.UpdatePullRequest(ctx, ref.Owner, ref.Slug, id, in)
+			if err != nil {
+				return err
+			}
+			if out.IsJSON() {
+				return out.Print(app.IO.Out, updated)
+			}
+			fmt.Fprintf(app.IO.Out, "Updated pull request #%d\n%s\n", id, pullRequestURL(app, ref, updated))
+			return nil
+		},
+	}
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.PullRequest{})...)
+	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
+	cmd.Flags().StringVarP(&title, "title", "t", "", "New title")
+	cmd.Flags().StringVarP(&body, "body", "b", "", "New description")
+	cmd.Flags().StringVarP(&bodyFile, "body-file", "F", "", "Read the description from a file (- for stdin)")
+	cmd.Flags().StringVarP(&base, "base", "B", "", "New destination branch")
+	cmd.Flags().StringArrayVarP(&reviewers, "reviewer", "r", nil, "Replace reviewers with these usernames (repeatable)")
+	cmd.Flags().BoolVar(&draft, "draft", false, "Mark the pull request as draft")
+	cmd.Flags().BoolVar(&ready, "ready", false, "Mark the pull request as ready for review")
+	cmd.Flags().BoolVar(&editor, "editor", false, "Edit the title and description in an editor")
+	return cmd
+}
+
+func newCmdReady(f *cmdutil.Factory) *cobra.Command {
+	var repoFlag string
+	var out *cmdutil.OutputFlags
+	cmd := &cobra.Command{
+		Use:   "ready [ID]",
+		Short: "Mark a draft pull request as ready for review",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			app, err := f.App()
+			if err != nil {
+				return err
+			}
+			ref, err := app.ResolveRepo(ctx, repoFlag)
+			if err != nil {
+				return err
+			}
+			id, _, err := resolvePullRequest(ctx, app, ref, firstArg(args))
+			if err != nil {
+				return err
+			}
+			ready := false
+			pr, err := app.Client.UpdatePullRequest(ctx, ref.Owner, ref.Slug, id, bitbucket.UpdatePullRequestInput{Draft: &ready})
+			if err != nil {
+				return err
+			}
+			if out.IsJSON() {
+				return out.Print(app.IO.Out, pr)
+			}
+			fmt.Fprintf(app.IO.Out, "Marked pull request #%d as ready for review\n", id)
+			return nil
+		},
+	}
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.PullRequest{})...)
+	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
+	return cmd
+}
+
 func newCmdCreate(f *cmdutil.Factory) *cobra.Command {
 	var repoFlag, title, body, bodyFile, base, head string
-	var closeSource, draft, fill, web, update bool
+	var closeSource, draft, fill, web, update, editor bool
 	var reviewers []string
 	var out *cmdutil.OutputFlags
 	cmd := &cobra.Command{
@@ -228,9 +524,6 @@ func newCmdCreate(f *cmdutil.Factory) *cobra.Command {
 			ctx := cmd.Context()
 			app, err := f.App()
 			if err != nil {
-				return err
-			}
-			if err := app.RequireCloud("pull requests"); err != nil {
 				return err
 			}
 			ref, err := app.ResolveRepo(ctx, repoFlag)
@@ -254,6 +547,13 @@ func newCmdCreate(f *cmdutil.Factory) *cobra.Command {
 				destination = defaultBranch(repository)
 			}
 			if destination == "" {
+				branch, branchErr := app.Client.DefaultBranch(ctx, ref.Owner, ref.Slug)
+				if branchErr != nil {
+					return fmt.Errorf("could not determine the default branch: pass --base (%v)", branchErr)
+				}
+				destination = branch
+			}
+			if destination == "" {
 				return fmt.Errorf("could not determine the default branch: pass --base")
 			}
 			if source == destination {
@@ -272,6 +572,9 @@ func newCmdCreate(f *cmdutil.Factory) *cobra.Command {
 				return fmt.Errorf("pull request #%d is already open for %s -> %s\n%s\nPass --update to change its title or description",
 					existing.ID, source, destination, pullRequestURL(app, ref, existing))
 			}
+			if existing == nil && update {
+				return fmt.Errorf("no open pull request found for %s -> %s to update", source, destination)
+			}
 
 			// --fill reads the branch the pull request is about: with --head that
 			// is not necessarily the branch checked out in this clone.
@@ -289,21 +592,38 @@ func newCmdCreate(f *cmdutil.Factory) *cobra.Command {
 					return err
 				}
 			}
-			if title == "" {
-				title, err = app.PromptText("Title")
-				if err != nil || strings.TrimSpace(title) == "" {
-					return fmt.Errorf("title is required: pass --title")
-				}
-				title = strings.TrimSpace(title)
-			}
 
+			bodySet := bodyFile != "" || cmd.Flags().Changed("body") || fill || editor
 			if bodyFile != "" {
 				body, err = readBody(bodyFile, app.IO.In)
 				if err != nil {
 					return err
 				}
 			} else if fill && body == "" {
-				body, _ = git.CommitBody(ctx, fillRef)
+				body, err = git.CommitBody(ctx, fillRef)
+				if err != nil {
+					return err
+				}
+			}
+
+			if editor {
+				initial := title
+				if body != "" {
+					initial += "\n\n" + body
+				}
+				edited, err := app.EditText(ctx, initial)
+				if err != nil {
+					return err
+				}
+				title, body = parsePullRequestTemplate(edited)
+			}
+
+			if title == "" {
+				title, err = app.PromptText("Title")
+				if err != nil || strings.TrimSpace(title) == "" {
+					return fmt.Errorf("title is required: pass --title")
+				}
+				title = strings.TrimSpace(title)
 			}
 
 			uuids := make([]string, 0, len(reviewers))
@@ -316,16 +636,20 @@ func newCmdCreate(f *cmdutil.Factory) *cobra.Command {
 			}
 
 			if existing != nil {
-				var reviewerUUIDs []string
-				if len(uuids) > 0 {
-					reviewerUUIDs = uuids
+				in := bitbucket.UpdatePullRequestInput{Title: &title}
+				if bodySet {
+					in.Description = &body
 				}
-				pr, err := app.Client.UpdatePullRequest(ctx, ref.Owner, ref.Slug, existing.ID, bitbucket.UpdatePullRequestInput{
-					Title:             title,
-					Description:       body,
-					CloseSourceBranch: closeSource,
-					Reviewers:         reviewerUUIDs,
-				})
+				if cmd.Flags().Changed("close-source-branch") {
+					in.CloseSourceBranch = &closeSource
+				}
+				if cmd.Flags().Changed("draft") {
+					in.Draft = &draft
+				}
+				if len(uuids) > 0 {
+					in.Reviewers = &uuids
+				}
+				pr, err := app.Client.UpdatePullRequest(ctx, ref.Owner, ref.Slug, existing.ID, in)
 				if err != nil {
 					return err
 				}
@@ -359,7 +683,7 @@ func newCmdCreate(f *cmdutil.Factory) *cobra.Command {
 			return nil
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.PullRequest{})...)
 	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
 	cmd.Flags().StringVarP(&title, "title", "t", "", "Pull request title")
 	cmd.Flags().StringVarP(&body, "body", "b", "", "Pull request description")
@@ -370,6 +694,7 @@ func newCmdCreate(f *cmdutil.Factory) *cobra.Command {
 	cmd.Flags().BoolVar(&closeSource, "close-source-branch", false, "Close the source branch after merging")
 	cmd.Flags().BoolVar(&draft, "draft", false, "Create as a draft pull request")
 	cmd.Flags().BoolVarP(&fill, "fill", "f", false, "Use the subject and body of the last commit on the source branch")
+	cmd.Flags().BoolVar(&editor, "editor", false, "Open an editor to write the title and description")
 	cmd.Flags().BoolVarP(&web, "web", "w", false, "Open the pull request in a browser")
 	cmd.Flags().BoolVar(&update, "update", false, "Update the pull request already open for the same branches instead of failing")
 	return cmd
@@ -385,9 +710,6 @@ func newCmdCheckout(f *cmdutil.Factory) *cobra.Command {
 			ctx := cmd.Context()
 			app, err := f.App()
 			if err != nil {
-				return err
-			}
-			if err := app.RequireCloud("pull request checkout"); err != nil {
 				return err
 			}
 			ref, err := app.ResolveRepo(ctx, repoFlag)
@@ -414,12 +736,27 @@ func newCmdCheckout(f *cmdutil.Factory) *cobra.Command {
 			if pr.Source.Repository != nil && pr.Destination != nil && pr.Destination.Repository != nil {
 				if !strings.EqualFold(pr.Source.Repository.UUID, pr.Destination.Repository.UUID) {
 					if cloneURL := pr.Source.Repository.CloneURL("https"); cloneURL != "" {
-						remote = cloneURL
+						name := sanitizeRemoteName(pr.Source.Repository.OwnerName())
+						if git.RemoteExists(ctx, name) {
+							remote = name
+						} else if err := git.AddRemote(ctx, name, cloneURL); err == nil {
+							remote = name
+						} else {
+							remote = cloneURL
+						}
 					}
 				}
 			}
-			if err := git.Fetch(ctx, remote, branch+":"+branch); err != nil {
-				return err
+			refspec := branch + ":" + branch
+			if err := git.Fetch(ctx, remote, refspec); err != nil {
+				// Bitbucket Cloud exposes pull request heads under
+				// refs/pull-requests/<id>/from; fall back to it when the
+				// source branch is not fetchable by name (forks, deleted
+				// branches).
+				prRefspec := fmt.Sprintf("refs/pull-requests/%d/from:%s", id, branch)
+				if fallbackErr := git.Fetch(ctx, remote, prRefspec); fallbackErr != nil {
+					return err
+				}
 			}
 			if err := git.Checkout(ctx, branch); err != nil {
 				return err
@@ -446,9 +783,6 @@ func newCmdMerge(f *cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := app.RequireCloud("pull request merge"); err != nil {
-				return err
-			}
 			ref, err := app.ResolveRepo(ctx, repoFlag)
 			if err != nil {
 				return err
@@ -473,11 +807,15 @@ func newCmdMerge(f *cmdutil.Factory) *cobra.Command {
 			if pr != nil && pr.Links.HTML.Href != "" {
 				htmlURL = pr.Links.HTML.Href
 			}
+			if pr != nil && pr.Queued {
+				fmt.Fprintf(app.IO.Out, "Queued pull request #%d for merge\n%s\n", id, htmlURL)
+				return nil
+			}
 			fmt.Fprintf(app.IO.Out, "Merged pull request #%d\n%s\n", id, htmlURL)
 			return nil
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.PullRequest{})...)
 	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
 	cmd.Flags().StringVarP(&strategy, "strategy", "s", "merge_commit", "Merge strategy: merge_commit, squash, fast_forward")
 	cmd.Flags().StringVarP(&message, "message", "m", "", "Merge commit message")
@@ -488,9 +826,10 @@ func newCmdMerge(f *cmdutil.Factory) *cobra.Command {
 func newCmdDecline(f *cmdutil.Factory) *cobra.Command {
 	var repoFlag, reason string
 	cmd := &cobra.Command{
-		Use:   "decline [ID]",
-		Short: "Decline a pull request",
-		Args:  cobra.MaximumNArgs(1),
+		Use:     "decline [ID]",
+		Aliases: []string{"close"},
+		Short:   "Decline a pull request",
+		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			app, err := f.App()
@@ -631,6 +970,8 @@ func newCmdRequestChanges(f *cmdutil.Factory) *cobra.Command {
 
 func newCmdComment(f *cmdutil.Factory) *cobra.Command {
 	var repoFlag, body, bodyFile string
+	var editor bool
+	var replyTo int
 	cmd := &cobra.Command{
 		Use:   "comment [ID]",
 		Short: "Comment on a pull request",
@@ -655,7 +996,13 @@ func newCmdComment(f *cmdutil.Factory) *cobra.Command {
 					return err
 				}
 			}
-			if strings.TrimSpace(body) == "" {
+			if editor {
+				body, err = app.EditText(ctx, body)
+				if err != nil {
+					return err
+				}
+			}
+			if strings.TrimSpace(body) == "" && !editor {
 				body, err = app.PromptText("Comment")
 				if err != nil {
 					return fmt.Errorf("comment body is required: pass --body or --body-file")
@@ -664,7 +1011,12 @@ func newCmdComment(f *cmdutil.Factory) *cobra.Command {
 			if strings.TrimSpace(body) == "" {
 				return fmt.Errorf("comment body is empty")
 			}
-			comment, err := app.Client.AddComment(ctx, ref.Owner, ref.Slug, id, body)
+			var comment *bitbucket.Comment
+			if replyTo > 0 {
+				comment, err = app.Client.AddCommentReply(ctx, ref.Owner, ref.Slug, id, replyTo, body)
+			} else {
+				comment, err = app.Client.AddComment(ctx, ref.Owner, ref.Slug, id, body)
+			}
 			if err != nil {
 				return err
 			}
@@ -678,6 +1030,14 @@ func newCmdComment(f *cmdutil.Factory) *cobra.Command {
 	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
 	cmd.Flags().StringVarP(&body, "body", "b", "", "Comment body")
 	cmd.Flags().StringVarP(&bodyFile, "body-file", "F", "", "Read the comment from a file (- for stdin)")
+	cmd.Flags().BoolVar(&editor, "editor", false, "Write the comment in an editor")
+	cmd.Flags().IntVar(&replyTo, "reply-to", 0, "Reply to the comment with this ID")
+	cmd.AddCommand(
+		newCmdCommentEdit(f),
+		newCmdCommentDelete(f),
+		newCmdCommentResolve(f, true),
+		newCmdCommentResolve(f, false),
+	)
 	return cmd
 }
 
@@ -710,18 +1070,22 @@ func newCmdComments(f *cmdutil.Factory) *cobra.Command {
 			if out.IsJSON() {
 				return out.Print(app.IO.Out, comments)
 			}
+			if len(comments) == 0 {
+				fmt.Fprintln(app.IO.Out, "No comments found.")
+				return nil
+			}
 			for _, comment := range comments {
 				if comment.Deleted {
 					continue
 				}
 				fmt.Fprintf(app.IO.Out, "%s  %s\n", comment.User.Label(), text.RelativeTime(comment.CreatedOn))
-				fmt.Fprintln(app.IO.Out, text.Indent(strings.TrimSpace(comment.Content.Raw), "  "))
+				fmt.Fprintln(app.IO.Out, text.Indent(formatMarkdown(app, strings.TrimSpace(comment.Content.Raw)), "  "))
 				fmt.Fprintln(app.IO.Out)
 			}
 			return nil
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.Comment{})...)
 	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
 	cmd.Flags().IntVarP(&limit, "limit", "L", 100, "Maximum number of comments")
 	return cmd
@@ -729,6 +1093,7 @@ func newCmdComments(f *cmdutil.Factory) *cobra.Command {
 
 func newCmdDiff(f *cmdutil.Factory) *cobra.Command {
 	var repoFlag string
+	var nameOnly bool
 	cmd := &cobra.Command{
 		Use:   "diff [ID]",
 		Short: "Show the diff of a pull request",
@@ -747,27 +1112,95 @@ func newCmdDiff(f *cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			diff, err := app.Client.GetPullRequestDiff(ctx, ref.Owner, ref.Slug, id)
-			if err != nil {
-				return err
-			}
-			_, err = app.IO.Out.Write(diff)
-			return err
+			return app.WithPager(ctx, func() error {
+				if nameOnly {
+					var names diffNameWriter
+					if err := app.Client.StreamPullRequestDiff(ctx, &names, ref.Owner, ref.Slug, id); err != nil {
+						return err
+					}
+					for _, name := range names.finish() {
+						fmt.Fprintln(app.IO.Out, name)
+					}
+					return nil
+				}
+				return app.Client.StreamPullRequestDiff(ctx, app.IO.Out, ref.Owner, ref.Slug, id)
+			})
 		},
 	}
 	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
+	cmd.Flags().BoolVar(&nameOnly, "name-only", false, "List only the changed file paths")
 	return cmd
+}
+
+// diffNameWriter extracts changed file names from a unified diff as it
+// streams, without buffering the whole diff.
+type diffNameWriter struct {
+	buf   []byte
+	names []string
+	seen  map[string]bool
+}
+
+func (d *diffNameWriter) Write(p []byte) (int, error) {
+	d.buf = append(d.buf, p...)
+	for {
+		idx := bytes.IndexByte(d.buf, '\n')
+		if idx < 0 {
+			break
+		}
+		d.parseLine(strings.TrimSuffix(string(d.buf[:idx]), "\r"))
+		d.buf = d.buf[idx+1:]
+	}
+	return len(p), nil
+}
+
+func (d *diffNameWriter) parseLine(line string) {
+	if !strings.HasPrefix(line, "diff --git ") {
+		return
+	}
+	rest := strings.TrimPrefix(line, "diff --git ")
+	idx := strings.LastIndex(rest, " b/")
+	if idx < 0 {
+		return
+	}
+	name := rest[idx+3:]
+	if name == "" {
+		return
+	}
+	if d.seen == nil {
+		d.seen = map[string]bool{}
+	}
+	if !d.seen[name] {
+		d.seen[name] = true
+		d.names = append(d.names, name)
+	}
+}
+
+func (d *diffNameWriter) finish() []string {
+	if len(d.buf) > 0 {
+		d.parseLine(strings.TrimSuffix(string(d.buf), "\r"))
+		d.buf = nil
+	}
+	return d.names
+}
+
+func diffFileNames(diff []byte) []string {
+	var writer diffNameWriter
+	_, _ = writer.Write(diff)
+	return writer.finish()
 }
 
 func newCmdChecks(f *cmdutil.Factory) *cobra.Command {
 	var repoFlag string
 	var limit int
+	var watch bool
+	var interval time.Duration
 	var out *cmdutil.OutputFlags
 	cmd := &cobra.Command{
 		Use:   "checks [ID]",
 		Short: "Show build statuses for a pull request",
-		Long:  "List the commit statuses reported for the pull request head and exit 1 when any status failed.",
-		Args:  cobra.MaximumNArgs(1),
+		Long: "List the commit statuses reported for the pull request head. Exits 1 when any status failed " +
+			"and 8 when checks are still pending (unless --watch waits for them to finish).",
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			app, err := f.App()
@@ -782,9 +1215,40 @@ func newCmdChecks(f *cmdutil.Factory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			statuses, err := app.Client.ListPullRequestStatuses(ctx, ref.Owner, ref.Slug, id, limit)
-			if err != nil {
-				return err
+			if watch && interval <= 0 {
+				return fmt.Errorf("--interval must be positive")
+			}
+			statusLimit := limit
+			if watch {
+				// Fetch every status so a pending check beyond --limit is not
+				// mistaken for a finished suite.
+				statusLimit = 0
+			}
+			var statuses []bitbucket.Status
+			for {
+				statuses, err = app.Client.ListPullRequestStatuses(ctx, ref.Owner, ref.Slug, id, statusLimit)
+				if err != nil {
+					return err
+				}
+				if !watch {
+					break
+				}
+				// No statuses yet right after a push is still pending.
+				pending := len(statuses) == 0
+				for _, status := range statuses {
+					switch strings.ToUpper(status.State) {
+					case "INPROGRESS", "PENDING":
+						pending = true
+					}
+				}
+				if !pending {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(interval):
+				}
 			}
 			if out.IsJSON() {
 				if err := out.Print(app.IO.Out, statuses); err != nil {
@@ -801,21 +1265,29 @@ func newCmdChecks(f *cmdutil.Factory) *cobra.Command {
 					return err
 				}
 			}
-			failed := 0
+			failed, pending := 0, 0
 			for _, status := range statuses {
-				if strings.EqualFold(status.State, "FAILED") {
+				switch strings.ToUpper(status.State) {
+				case "FAILED":
 					failed++
+				case "INPROGRESS", "PENDING":
+					pending++
 				}
 			}
 			if failed > 0 {
 				return &cmdutil.ExitError{Code: 1, Err: fmt.Errorf("%d check(s) failed", failed)}
 			}
+			if pending > 0 {
+				return &cmdutil.ExitError{Code: 8, Err: fmt.Errorf("%d check(s) still pending", pending)}
+			}
 			return nil
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.Status{})...)
 	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
 	cmd.Flags().IntVarP(&limit, "limit", "L", 100, "Maximum number of statuses")
+	cmd.Flags().BoolVar(&watch, "watch", false, "Wait until all checks finish")
+	cmd.Flags().DurationVar(&interval, "interval", 5*time.Second, "Polling interval for --watch")
 	return cmd
 }
 
@@ -848,6 +1320,10 @@ func newCmdCommits(f *cmdutil.Factory) *cobra.Command {
 			if out.IsJSON() {
 				return out.Print(app.IO.Out, commits)
 			}
+			if len(commits) == 0 {
+				fmt.Fprintln(app.IO.Out, "No commits found.")
+				return nil
+			}
 			t := tableprinter.New(app.IO).Header("HASH", "MESSAGE", "AUTHOR", "DATE")
 			for _, commit := range commits {
 				hash := commit.Hash
@@ -859,7 +1335,7 @@ func newCmdCommits(f *cmdutil.Factory) *cobra.Command {
 			return t.Render()
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.Commit{})...)
 	cmd.Flags().StringVarP(&repoFlag, "repo", "R", "", "Repository as OWNER/REPO")
 	cmd.Flags().IntVarP(&limit, "limit", "L", 100, "Maximum number of commits")
 	return cmd
@@ -927,6 +1403,13 @@ func nonEmpty(values []string) []string {
 	return out
 }
 
+func formatMarkdown(app *cmdutil.App, content string) string {
+	if !app.IO.IsStdoutTTY() {
+		return content
+	}
+	return text.RenderMarkdown(content, app.IO.ColorEnabled(), 0)
+}
+
 func readBody(path string, stdin io.Reader) (string, error) {
 	if path == "-" {
 		data, err := io.ReadAll(io.LimitReader(stdin, 4<<20))
@@ -937,4 +1420,31 @@ func readBody(path string, stdin io.Reader) (string, error) {
 		return "", err
 	}
 	return string(data), nil
+}
+
+// parsePullRequestTemplate splits editor output into a title (first line) and
+// description (the rest). Keeping the first line strict means an empty title
+// is reported instead of silently promoting the body to a title.
+func parsePullRequestTemplate(text string) (string, string) {
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	title := strings.TrimSpace(lines[0])
+	body := strings.TrimSpace(strings.Join(lines[1:], "\n"))
+	return title, body
+}
+
+func sanitizeRemoteName(value string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(value)) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	name := strings.Trim(b.String(), "-.")
+	if name == "" {
+		return "fork"
+	}
+	return name
 }

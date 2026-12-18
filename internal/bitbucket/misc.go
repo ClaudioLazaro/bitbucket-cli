@@ -151,7 +151,13 @@ func (c *Client) UploadDownload(ctx context.Context, owner, slug, filename strin
 	if err != nil {
 		return nil, err
 	}
-	req, err := c.newRequest(ctx, "POST", rawURL, nil, mw.FormDataContentType(), nil)
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if c.Timeout > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, c.Timeout)
+		defer cancel()
+	}
+	req, err := c.newRequest(reqCtx, "POST", rawURL, nil, mw.FormDataContentType(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +183,18 @@ func (c *Client) UploadDownload(ctx context.Context, owner, slug, filename strin
 		return nil, err
 	}
 	return &download, nil
+}
+
+// StreamDownload streams a repository download file to w.
+func (c *Client) StreamDownload(ctx context.Context, w io.Writer, owner, slug, filename string) error {
+	if !c.IsCloud() {
+		return unsupported("downloads")
+	}
+	if strings.TrimSpace(filename) == "" {
+		return fmt.Errorf("download file name is required")
+	}
+	path := c.RepoPath(owner, slug) + "/downloads/" + url.PathEscape(filename)
+	return c.GetRawTo(ctx, path, nil, "*/*", w)
 }
 
 // DeleteDownload removes a file from the downloads directory.
@@ -229,6 +247,47 @@ func (c *Client) CreateWebhook(ctx context.Context, owner, slug, description, ta
 	}
 	var hook Webhook
 	if err := c.Send(ctx, "POST", c.RepoPath(owner, slug)+"/hooks", body, &hook); err != nil {
+		return nil, err
+	}
+	return &hook, nil
+}
+
+// UpdateWebhookInput holds the webhook fields changed by UpdateWebhook. Nil
+// pointers leave a field untouched.
+type UpdateWebhookInput struct {
+	Description *string
+	URL         *string
+	Active      *bool
+	Events      *[]string
+	Secret      *string
+}
+
+// UpdateWebhook edits a repository webhook.
+func (c *Client) UpdateWebhook(ctx context.Context, owner, slug, uuid string, in UpdateWebhookInput) (*Webhook, error) {
+	if !c.IsCloud() {
+		return nil, unsupported("webhooks")
+	}
+	body := map[string]any{}
+	if in.Description != nil {
+		body["description"] = *in.Description
+	}
+	if in.URL != nil {
+		body["url"] = *in.URL
+	}
+	if in.Active != nil {
+		body["active"] = *in.Active
+	}
+	if in.Events != nil {
+		body["events"] = *in.Events
+	}
+	if in.Secret != nil {
+		body["secret"] = *in.Secret
+	}
+	if len(body) == 0 {
+		return c.GetWebhook(ctx, owner, slug, uuid)
+	}
+	var hook Webhook
+	if err := c.Send(ctx, "PUT", c.RepoPath(owner, slug)+"/hooks/"+url.PathEscape(uuid), body, &hook); err != nil {
 		return nil, err
 	}
 	return &hook, nil
@@ -364,10 +423,42 @@ func (c *Client) DeleteGPGKey(ctx context.Context, user, fingerprint string) err
 	return c.Send(ctx, "DELETE", "/users/"+url.PathEscape(user)+"/gpg-keys/"+url.PathEscape(fingerprint), nil, nil)
 }
 
+type dcBuildStatus struct {
+	Key         string `json:"key"`
+	Name        string `json:"name"`
+	URL         string `json:"url"`
+	Description string `json:"description"`
+	State       string `json:"state"`
+	Ref         string `json:"ref"`
+	DateAdded   int64  `json:"dateAdded"`
+}
+
+func (c *Client) dcBuildStatusURL(commit string) string {
+	base := strings.TrimSuffix(strings.TrimRight(c.BaseURL.String(), "/"), "/rest/api/1.0")
+	return base + "/rest/build-status/1.0/commits/" + url.PathEscape(commit)
+}
+
 // ListCommitStatuses lists statuses for a commit.
 func (c *Client) ListCommitStatuses(ctx context.Context, owner, slug, commit string, limit int) ([]Status, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("commit statuses")
+		raws, err := GetAll[dcBuildStatus](ctx, c, c.dcBuildStatusURL(commit), nil, limit)
+		if err != nil {
+			return nil, err
+		}
+		statuses := make([]Status, 0, len(raws))
+		for _, raw := range raws {
+			statuses = append(statuses, Status{
+				Type:        "buildstatus",
+				Key:         raw.Key,
+				Refname:     raw.Ref,
+				URL:         raw.URL,
+				State:       raw.State,
+				Name:        raw.Name,
+				Description: raw.Description,
+				CreatedOn:   dcTime(raw.DateAdded),
+			})
+		}
+		return statuses, nil
 	}
 	return GetAll[Status](ctx, c, fmt.Sprintf("%s/commit/%s/statuses", c.RepoPath(owner, slug), url.PathEscape(commit)), nil, limit)
 }
@@ -384,7 +475,30 @@ type CreateCommitStatusInput struct {
 // CreateCommitStatus posts a build status for a commit.
 func (c *Client) CreateCommitStatus(ctx context.Context, owner, slug, commit string, in CreateCommitStatusInput) (*Status, error) {
 	if !c.IsCloud() {
-		return nil, unsupported("commit statuses")
+		body := map[string]any{
+			"key":   in.Key,
+			"state": strings.ToUpper(in.State),
+		}
+		if in.URL != "" {
+			body["url"] = in.URL
+		}
+		if in.Name != "" {
+			body["name"] = in.Name
+		}
+		if in.Description != "" {
+			body["description"] = in.Description
+		}
+		if err := c.Send(ctx, "POST", c.dcBuildStatusURL(commit), body, nil); err != nil {
+			return nil, err
+		}
+		return &Status{
+			Type:        "buildstatus",
+			Key:         in.Key,
+			State:       strings.ToUpper(in.State),
+			URL:         in.URL,
+			Name:        in.Name,
+			Description: in.Description,
+		}, nil
 	}
 	body := map[string]any{
 		"key":   in.Key,

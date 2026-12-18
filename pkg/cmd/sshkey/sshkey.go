@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/ClaudioLazaro/bitbucket-cli/internal/bitbucket"
 	"github.com/ClaudioLazaro/bitbucket-cli/internal/cmdutil"
 	"github.com/ClaudioLazaro/bitbucket-cli/internal/tableprinter"
 	"github.com/ClaudioLazaro/bitbucket-cli/internal/text"
@@ -48,6 +49,10 @@ func newCmdList(f *cmdutil.Factory) *cobra.Command {
 			if out.IsJSON() {
 				return out.Print(app.IO.Out, keys)
 			}
+			if len(keys) == 0 {
+				fmt.Fprintln(app.IO.Out, "No SSH keys found.")
+				return nil
+			}
 			t := tableprinter.New(app.IO).Header("ID", "LABEL", "FINGERPRINT", "CREATED")
 			for _, key := range keys {
 				t.AddRow(strconv.Itoa(key.ID), key.Label, key.Fingerprint, text.RelativeTime(key.CreatedOn))
@@ -55,7 +60,7 @@ func newCmdList(f *cmdutil.Factory) *cobra.Command {
 			return t.Render()
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.SSHKey{})...)
 	return cmd
 }
 
@@ -91,7 +96,7 @@ func newCmdAdd(f *cmdutil.Factory) *cobra.Command {
 			return nil
 		},
 	}
-	out = cmdutil.AddOutputFlags(cmd)
+	out = cmdutil.AddOutputFlags(cmd, cmdutil.JSONFields(bitbucket.SSHKey{})...)
 	cmd.Flags().StringVar(&title, "title", "bk", "Key label")
 	cmd.Flags().StringVar(&keyFile, "key-file", "", "Public key file")
 	_ = cmd.MarkFlagRequired("key-file")

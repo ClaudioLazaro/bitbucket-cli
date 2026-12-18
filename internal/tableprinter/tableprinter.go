@@ -45,11 +45,24 @@ func (t *Table) Render() error {
 
 func (t *Table) renderPlain(w io.Writer) error {
 	for _, row := range t.rows {
-		if _, err := fmt.Fprintln(w, strings.Join(row, "\t")); err != nil {
+		cells := make([]string, len(row))
+		for i, cell := range row {
+			cells[i] = cleanCell(cell)
+		}
+		if _, err := fmt.Fprintln(w, strings.Join(cells, "\t")); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// cleanCell prevents tabs and newlines from breaking table columns.
+func cleanCell(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	return s
 }
 
 func (t *Table) renderTTY(w io.Writer) error {
@@ -116,7 +129,7 @@ func writeRow(w io.Writer, row []string, widths []int, header bool) error {
 	for i, width := range widths {
 		cell := ""
 		if i < len(row) {
-			cell = row[i]
+			cell = cleanCell(row[i])
 		}
 		cell = text.Truncate(cell, width)
 		if i == len(widths)-1 {

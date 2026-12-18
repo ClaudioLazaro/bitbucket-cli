@@ -199,11 +199,44 @@ func (r *Repository) NameWithOwner() string {
 	return r.SlugOrName()
 }
 
+// UnmarshalJSON accepts both Cloud (snake_case) and Data Center (camelCase)
+// repository shapes.
+func (r *Repository) UnmarshalJSON(b []byte) error {
+	type alias Repository
+	aux := struct {
+		*alias
+		Public *bool  `json:"public"`
+		SCMID  string `json:"scmId"`
+	}{alias: (*alias)(r)}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	if aux.Public != nil {
+		r.IsPrivate = !*aux.Public
+	}
+	if r.SCM == "" {
+		r.SCM = aux.SCMID
+	}
+	return nil
+}
+
 // CloneURL returns the clone URL for the requested protocol ("https" or "ssh").
+// Data Center links use the names "http" and "ssh", so the http link is
+// accepted as the HTTPS clone URL.
 func (r *Repository) CloneURL(protocol string) string {
-	for _, link := range r.Links.Clone {
-		if strings.EqualFold(link.Name, protocol) && link.Href != "" {
-			return link.Href
+	protocol = strings.ToLower(protocol)
+	names := []string{protocol}
+	switch protocol {
+	case "https":
+		names = []string{"https", "http"}
+	case "http":
+		names = []string{"http", "https"}
+	}
+	for _, name := range names {
+		for _, link := range r.Links.Clone {
+			if strings.EqualFold(link.Name, name) && link.Href != "" {
+				return link.Href
+			}
 		}
 	}
 	if r.Links.HTML.Href != "" && protocol == "https" {
@@ -430,6 +463,14 @@ func (p *Pipeline) Status() string {
 		return p.State.Result.Name
 	}
 	return p.State.Name
+}
+
+// Finished reports whether the pipeline reached a terminal state.
+func (p *Pipeline) Finished() bool {
+	if p == nil || p.State == nil {
+		return false
+	}
+	return strings.EqualFold(p.State.Name, "COMPLETED") || p.State.Result != nil && p.State.Result.Name != ""
 }
 
 // Step is one step of a pipeline.

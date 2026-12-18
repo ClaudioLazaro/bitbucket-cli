@@ -24,7 +24,15 @@ bk auth status
 ```
 
 O `auth status` mostra `ok`, `not logged in` ou o erro HTTP de cada host. Ele
-também indica se o token veio de `env`, `keyring` ou `file`.
+também indica se o token veio de `env`, `keyring` ou `file`. Use
+`bk auth status --skip-verify` para conferir a presença dos tokens sem chamar a
+API. Com vários hosts, `bk auth switch HOST` troca o host ativo.
+
+Se o `git push`/`pull` por HTTPS pedir senha, registre o helper:
+
+```sh
+bk auth setup-git --hostname bitbucket.org
+```
 
 ## 403 Forbidden
 
@@ -61,8 +69,24 @@ bk api /repositories/minha-workspace/api
 ## 429 e 5xx
 
 O cliente tenta novamente até três vezes em `429`, `502`, `503` e `504`,
-respeitando `Retry-After`. Se persistir, reduza `--limit` e verifique o status
-do Bitbucket. Em pipelines, evite `--limit 0` em repositórios grandes.
+respeitando `Retry-After` (limitado a 30s) com backoff e jitter. Apenas
+métodos idempotentes (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`, `TRACE`) são
+repetidos; `POST`/`PATCH` falham direto para não duplicar operações. Se
+persistir, reduza `--limit` e verifique o status do Bitbucket. Em pipelines,
+evite `--limit 0` em repositórios grandes.
+
+Para requisições longas (logs, uploads, downloads), aumente o timeout:
+
+```sh
+BK_HTTP_TIMEOUT=5m bk download get arquivo.bin -R minha-workspace/api -o arquivo.bin
+```
+
+## Cancelamento e códigos de saída
+
+Ctrl-C/SIGTERM cancela requisições HTTP, esperas de retry e polling
+(`pr checks --watch`, `pipeline watch`, `pipeline logs --follow`) e encerra com
+código 130. `bk pr checks` retorna 1 quando algum check falhou e 8 quando
+ainda há checks `INPROGRESS`/`PENDING`; `--watch` espera até todos terminarem.
 
 ## "no Bitbucket host configured"
 
@@ -117,6 +141,28 @@ bk auth login --access-token --with-token < access-token.txt
 ```sh
 bk repo list minha-workspace --json=slug,is_private
 ```
+
+Campos desconhecidos retornam erro listando os disponíveis; campos aninhados
+usam ponto (`--json=author.display_name`). Para transformações arbitrárias,
+use `--jq`:
+
+```sh
+bk pr list -R minha-workspace/api --json --jq '.[].title'
+```
+
+## Editor e pager
+
+`--editor` usa `hosts.<host>.editor` > `BK_EDITOR` > `VISUAL` > `EDITOR` >
+`vi`/`notepad`. O pager configurado em `pager`, `BK_PAGER` ou `PAGER` é usado
+quando stdout é TTY em `pr view`, `pr diff` e `pipeline logs`. Para desativar,
+não defina `PAGER` ou use `PAGER=cat`.
+
+## Aviso de HTTP sem TLS
+
+`bk auth login` avisa quando o host ou `BK_API_URL` usam `http://` fora de
+loopback, pois o token viajaria sem criptografia. Prefira HTTPS; o cliente
+também recusa seguir uma URL absoluta da API que troque o esquema de `https`
+para `http`.
 
 `--json` sozinho imprime todos os campos. Esse comportamento é coberto por
 teste para evitar regressão.
@@ -215,3 +261,49 @@ BK_HTTP_DEBUG=1 bk <comando> 2>debug.log
 
 Remova tokens do log antes de compartilhar. Abra uma issue com o comando, o
 status HTTP e o `x-request-id`.
+
+## OAuth 2.0 (`bk auth login --web`)
+
+- O callback escuta em `127.0.0.1:<porta>/callback`. Se o consumer OAuth exigir
+  uma redirect URI fixa, use `--callback-port` ou registre
+  `http://127.0.0.1:0/callback` se o provedor permitir porta dinâmica.
+- `OAuth consumer key is required`: passe `--client-id`/`--client-secret` ou
+  exporte `BK_CLIENT_ID`/`BK_CLIENT_SECRET`.
+- `OAuth token expired and could not be refreshed`: o refresh token foi
+  revogado ou o consumer mudou; rode `bk auth login --web` novamente.
+- `bk auth refresh` força a renovação; `bk auth status` mostra o estado real.
+- Para endpoints de teste ou proxy, configure `BK_OAUTH_AUTHORIZE_URL` e
+  `BK_OAUTH_TOKEN_URL`.
+
+## Extensões
+
+- `extension repository must contain an executable named bk-<nome> at its root`:
+  o executável precisa estar na raiz do repositório clonado e ter permissão de
+  execução (bk ajusta `+x` automaticamente em Unix quando possível).
+- Extensões instaladas ficam em `$XDG_CONFIG_HOME/bk/extensions/bk-<nome>`
+  (ou `$BK_CONFIG_DIR/extensions`). `bk <nome>` também procura `bk-<nome>` no
+  `PATH`.
+- Se uma extensão não aparece em `bk extension list`, verifique o
+  `BK_CONFIG_DIR` usado na instalação.
+- `bk extension upgrade` usa `git pull --ff-only`; conflitos locais exigem
+  reinstalar com `bk extension install ... --force`.
+
+## MCP server
+
+- `bk mcp serve` fala JSON-RPC delimitado por linhas (newline-delimited JSON)
+  em stdin/stdout; logs e erros do `bk` executado por ferramenta vão no texto
+  de resposta do tool (`isError: true` quando o exit code é diferente de 0).
+- Cada chamada executa o binário `bk` atual com o mesmo ambiente; garanta que
+  `BK_HOST`/`BK_TOKEN`/`BK_CONFIG_DIR` estejam visíveis para o processo do
+  servidor MCP. Use `--read-only` para remover ferramentas mutantes.
+
+## Upgrade
+
+- `checksum mismatch` ou `release has no checksums.txt`: o release não pôde ser
+  verificado; o binário atual não é alterado.
+- `bk upgrade --check` só consulta a API do GitHub. `BK_RELEASE_REPO` troca o
+  repositório; `BK_UPGRADE_API_URL` aponta para um endpoint compatível (testes
+  e mirrors).
+- Em ambientes sem permissão de escrita no executável atual, use o tarball/zip
+  da release e instale manualmente (o release inclui `checksums.txt`,
+  `checksums.txt.sig`, `checksums.txt.pem` e `bk.spdx.json`).

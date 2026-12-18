@@ -39,8 +39,10 @@ bk --hostname bitbucket.org repo list minha-workspace
 BK_HOST=https://bitbucket.example.com bk repo list PROJ
 ```
 
-`bk auth login` e `bk auth status` têm um `--hostname` próprio, que vence o
-global quando aparece depois do subcomando.
+`--hostname` é uma flag global persistente e funciona antes ou depois do
+subcomando em todos os comandos (inclusive `auth`). `bk auth token --hostname
+outro` retorna o token armazenado daquele host; `BK_TOKEN` só é impresso para o
+host ativo configurado (`BK_HOST`/`active_host`).
 
 ## config.yml
 
@@ -77,6 +79,9 @@ aliases:
 | `hosts.<hostname>.workspace` | slug | default do Cloud |
 | `hosts.<hostname>.project` | chave | default do Data Center |
 | `hosts.<hostname>.api_url` | URL | base REST completa, inclusive path de contexto |
+| `hosts.<hostname>.git_protocol` | `https` ou `ssh` | protocolo padrão de clone |
+| `hosts.<hostname>.editor` | comando | editor usado por `--editor` |
+| `hosts.<hostname>.pager` | comando | pager de `pr view`, `pr diff` e `pipeline logs` |
 | `aliases.<nome>` | expansão | palavras separadas por espaço |
 
 Comandos de leitura/escrita:
@@ -88,6 +93,9 @@ bk config get workspace
 bk config set active_host bitbucket.org
 bk config set workspace minha-workspace
 bk config set project PROJ
+bk config set git_protocol ssh
+bk config set editor "code --wait"
+bk config set pager "less -FRX"
 ```
 
 ## Normalização de host
@@ -134,8 +142,46 @@ arquivo e avisa no login.
 
 - Gravado com `0600`; o diretório é `0700`.
 - `BK_FORCE_FILE_STORE=1` ignora o keyring (CI, containers, keyring travado).
-- `bk auth logout` remove a entrada dos dois backends.
+- `bk auth logout` remove a entrada dos dois backends e falha se não conseguir
+  remover do keyring (para não fingir sucesso com o token ainda ativo).
 - `bk auth token` imprime o token cru; trate como segredo.
+- `bk auth login --insecure-storage` grava intencionalmente no arquivo e limpa
+  uma eventual entrada antiga do keyring.
+- `bk auth switch HOST` troca o `active_host`.
+- `bk auth status --skip-verify` mostra quais hosts têm token sem chamar a API.
+- `bk auth setup-git` registra `bk auth git-credential` como credential helper
+  do git para o host (HTTPS), permitindo `git push`/`git pull` com o token
+  armazenado. Para tokens Bearer, o usuário do git é `x-token-auth`.
+
+### OAuth 2.0 (Bitbucket Cloud)
+
+`bk auth login --web` executa o fluxo authorization code com callback local em
+`127.0.0.1` e state aleatório:
+
+```sh
+export BK_CLIENT_ID=consumer_key
+export BK_CLIENT_SECRET=consumer_secret
+bk auth login --web --hostname bitbucket.org --scopes "account repository pullrequest pipeline"
+```
+
+- `--client-id`/`--client-secret` (ou `BK_CLIENT_ID`/`BK_CLIENT_SECRET`) vêm do
+  OAuth consumer registrado no workspace; o secret é enviado ao token endpoint
+  via Basic auth.
+- `--callback-port` fixa a porta do callback (padrão: porta livre); o endereço
+  é `http://127.0.0.1:<porta>/callback`.
+- `--scopes` aceita escopos separados por vírgula ou espaço; o padrão cobre
+  leitura/escrita de account/repository/pullrequest/pipeline/webhook/snippet.
+- Endpoints padrão: `https://bitbucket.org/site/oauth2/authorize` e
+  `https://bitbucket.org/site/oauth2/access_token`; podem ser alterados por
+  `BK_OAUTH_AUTHORIZE_URL`/`BK_OAUTH_TOKEN_URL`.
+- O credencial armazenado inclui `access_token`, `refresh_token`, `expires_at`,
+  `scopes`, `client_id` e `client_secret` no keyring ou no arquivo `0600`.
+- Access tokens a até 2 minutos de expirar são renovados automaticamente com
+  `grant_type=refresh_token` antes de cada comando; o novo par é persistido.
+  `bk auth refresh` força a renovação; `bk auth token` também renova se
+  necessário.
+- Em fluxos de CI prefira API tokens/PATs (`--with-token`); `--web` requere um
+  navegador e é somente Bitbucket Cloud.
 
 ### Métodos
 
@@ -143,7 +189,7 @@ arquivo e avisa no login.
 | --- | --- | --- |
 | Cloud, API token de usuário | `basic` | `Authorization: Basic base64(email:token)` |
 | Cloud, access token de repo/projeto/workspace | `bearer` | `Authorization: Bearer token` |
-| Cloud, OAuth (futuro) | `bearer` | idem |
+| Cloud, OAuth 2.0 (`--web`) | `bearer` | `Authorization: Bearer access_token` |
 | Data Center, PAT | `bearer` (default) | idem |
 | Data Center, usuário e senha | `basic` | Basic |
 
@@ -164,6 +210,14 @@ App passwords não são suportadas: a Atlassian as removeu em julho de 2026.
 | `BK_CONFIG_DIR` | diretório de configuração | `/tmp/bk-ci` |
 | `BK_FORCE_FILE_STORE` | força `credentials.json` | `1` |
 | `BK_HTTP_DEBUG` | loga método, URL e status | `1` |
+| `BK_HTTP_TIMEOUT` | timeout HTTP (Go duration ou segundos) | `30s`, `90` |
+| `BK_CLIENT_ID` / `BK_CLIENT_SECRET` | consumer OAuth 2.0 (Cloud) | `key` / `secret` |
+| `BK_OAUTH_AUTHORIZE_URL` / `BK_OAUTH_TOKEN_URL` | sobrescreve endpoints OAuth | `http://127.0.0.1:...` |
+| `BK_RELEASE_REPO` | repositório GitHub usado por `bk upgrade` | `dono/repo` |
+| `BK_UPGRADE_API_URL` | endpoint da API de releases | `https://.../releases/latest` |
+| `BK_GIT_PROTOCOL` | protocolo padrão de clone | `ssh` |
+| `BK_EDITOR` | editor de `--editor` | `code --wait` |
+| `BK_PAGER` | pager de saída longa | `less -FRX` |
 | `HTTPS_PROXY` / `NO_PROXY` | proxy HTTP do runtime Go | padrão do ambiente |
 
 ## Defaults de repositório
@@ -202,22 +256,30 @@ bk pl --state open
 | Recurso | Efeito |
 | --- | --- |
 | `--json` | objeto/lista completa em JSON |
-| `--json=slug,is_private` | filtra campos de topo |
+| `--json=slug,is_private` | filtra campos de topo (valida campos desconhecidos) |
+| `--json=author.display_name` | aceita caminhos aninhados com ponto |
+| `--jq '.[] \| .slug'` | filtro jq (gojq) sobre o JSON |
 | `--template '{{.slug}}'` | template Go sobre o JSON |
-| stdout não-TTY | tabelas viram linhas TSV, sem cabeçalho |
-| `bk pr checks` | exit 1 se algum status for `FAILED` |
+| stdout não-TTY | tabelas viram linhas TSV (abas/quebras sanitizadas) |
+| `bk pr checks` | exit 1 se algum status for `FAILED`; exit 8 se houver pendentes |
 
-Campos aninhados não são filtrados por `--json=campos`; use `--json` e `jq`.
+`--template` inclui as funções `join`, `json`, `timeago`, `truncate`, `indent` e
+`tablerow`. `--jq` e `--template` são mutuamente exclusivos. O `--json` valida
+os nomes de campos contra a lista exibida no `--help`; listas vazias ainda
+validam os campos conhecidos, e campos conhecidos ausentes por `omitempty` saem
+como `null`. Números grandes são preservados sem passar por `float64`.
 
 ## Códigos de saída
 
 | Código | Significado |
 | --- | --- |
 | `0` | comando concluído |
-| `1` | erro de validação, HTTP, autenticação ou `pr checks` com status `FAILED` |
+| `1` | erro de validação, HTTP, autenticação, `pr checks` com `FAILED` ou `pipeline watch` com falha |
+| `8` | `pr checks` com checks ainda pendentes (`INPROGRESS`/`PENDING`) |
+| `130` | comando interrompido (Ctrl-C/SIGTERM) |
 
-O `bk` não usa códigos específicos por tipo de erro; scripts devem tratar `1`
-como falha genérica e ler o stderr.
+O contexto é cancelado em `SIGINT`/`SIGTERM`, incluindo requisições HTTP,
+esperas de retry e polling de `--watch`/`--follow`.
 
 ## Completion
 
@@ -237,15 +299,34 @@ bk completion powershell | Out-String | Invoke-Expression
 
 Use `--no-descriptions` para shells que não exibem descrições.
 
-## Debug
+## Debug, retry e streaming
 
 ```sh
 BK_HTTP_DEBUG=1 bk repo list minha-workspace
 ```
 
-Imprime `> GET URL` e `< 200 URL` no stderr. Tokens não aparecem em URL nem no
-log. Para diagnosticar erros HTTP, o `bk` também mostra o `x-request-id` do
-Bitbucket quando presente.
+Imprime `> GET URL`, `< 200 URL` e tentativas de retry no stderr. Tokens não
+aparecem no log. Para diagnosticar erros HTTP, o `bk` também mostra o
+`x-request-id` do Bitbucket quando presente.
+
+Retry com backoff exponencial e jitter ocorre apenas em métodos idempotentes
+(`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`, `TRACE`) para `429`, `502`, `503` e
+`504`; `POST`/`PATCH` não são repetidos para evitar duplicidade. `Retry-After`
+é respeitado até o limite de 30s e a espera observa o cancelamento do
+contexto. Logs de pipeline, diffs e downloads são transmitidos em streaming;
+respostas JSON têm teto de 64 MiB (buffer de `GetRaw`: 256 MiB). O timeout
+HTTP padrão é 60s para requisições JSON/uploads e pode ser ajustado com
+`BK_HTTP_TIMEOUT`; streams longos usam o contexto (Ctrl-C/SIGTERM) e não são
+abortados pelo timeout total.
+
+Downloads e operações lentas se beneficiam de um timeout maior:
+
+```sh
+BK_HTTP_TIMEOUT=5m bk pipeline logs 123 --follow
+```
+
+Se o host usar `http://` fora de loopback, o login avisa que o token trafega
+sem criptografia; prefira HTTPS.
 
 ## Exemplos de CI
 
@@ -279,3 +360,18 @@ export BK_AUTH_METHOD=bearer
 export BK_REPO=minha-workspace/api
 bk repo view
 ```
+
+## Upgrade e verificação de assinatura
+
+`bk upgrade --verify-signature` exige `cosign` no `PATH` (ou `BK_COSIGN`) e
+verifica a assinatura keyless de `checksums.txt` usando
+`checksums.txt.sig`/`checksums.txt.pem` anexados ao release. A identidade
+esperada é o workflow GitHub Actions de `BK_RELEASE_REPO` (padrão
+`ClaudioLazaro/bitbucket-cli`) emitida por
+`https://token.actions.githubusercontent.com`. Sem a flag, o upgrade valida
+apenas o SHA256 do arquivo contra `checksums.txt`; a assinatura continua
+verificável manualmente com `cosign verify-blob`.
+
+Os manifests de Homebrew, Scoop e Winget são gerados em `dist/packaging/` no
+job de release por `go run ./script/gen-packaging` e publicados como assets
+(`bk.rb`, `bk.json`, `bk.yaml`), junto com `.deb`/`.rpm` e `bk.spdx.json`.

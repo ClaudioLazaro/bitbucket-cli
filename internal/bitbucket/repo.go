@@ -84,6 +84,7 @@ func (c *Client) CreateRepository(ctx context.Context, workspace, slug string, i
 		"name":     slug,
 		"scmId":    scm,
 		"forkable": true,
+		"public":   !in.IsPrivate,
 	}
 	if in.Description != "" {
 		body["description"] = in.Description
@@ -180,4 +181,104 @@ func RepositoryFromInput(input, defaultHost string) (owner, slug, host string, e
 	default:
 		return "", "", "", fmt.Errorf("invalid repository %q: expected OWNER/REPO", input)
 	}
+}
+
+// GetBranch fetches one branch by name.
+func (c *Client) GetBranch(ctx context.Context, owner, slug, name string) (*Branch, error) {
+	if !c.IsCloud() {
+		query := url.Values{"filterText": []string{name}, "details": []string{"true"}, "limit": []string{"100"}}
+		var page Page[Branch]
+		if err := c.Get(ctx, c.RepoPath(owner, slug)+"/branches", query, &page); err != nil {
+			return nil, err
+		}
+		for i := range page.Values {
+			branch := &page.Values[i]
+			if strings.EqualFold(branch.Label(), name) || strings.EqualFold(branch.ID, "refs/heads/"+name) {
+				if branch.Name == "" {
+					branch.Name = branch.Label()
+				}
+				return branch, nil
+			}
+		}
+		return nil, fmt.Errorf("branch %q not found", name)
+	}
+	var branch Branch
+	path := c.RepoPath(owner, slug) + "/refs/branches/" + url.PathEscape(name)
+	if err := c.Get(ctx, path, nil, &branch); err != nil {
+		return nil, err
+	}
+	return &branch, nil
+}
+
+func (c *Client) dcBranchUtilsPath(owner, slug string) string {
+	return c.dcWebBase() + "/rest/branch-utils/1.0" + c.RepoPath(owner, slug) + "/branches"
+}
+
+// CreateBranch creates a branch pointing at target (a commit hash or ref).
+func (c *Client) CreateBranch(ctx context.Context, owner, slug, name, target string) (*Branch, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, fmt.Errorf("branch name is required")
+	}
+	if strings.TrimSpace(target) == "" {
+		return nil, fmt.Errorf("branch target commit is required")
+	}
+	if !c.IsCloud() {
+		body := map[string]any{"name": name, "startPoint": target}
+		var branch Branch
+		if err := c.Send(ctx, "POST", c.dcBranchUtilsPath(owner, slug), body, &branch); err != nil {
+			return nil, err
+		}
+		if branch.Name == "" {
+			branch.Name = branch.Label()
+		}
+		return &branch, nil
+	}
+	body := map[string]any{
+		"name":   name,
+		"target": map[string]string{"hash": target},
+	}
+	var branch Branch
+	path := c.RepoPath(owner, slug) + "/refs/branches"
+	if err := c.Send(ctx, "POST", path, body, &branch); err != nil {
+		return nil, err
+	}
+	return &branch, nil
+}
+
+// DeleteBranch deletes a branch by name.
+func (c *Client) DeleteBranch(ctx context.Context, owner, slug, name string) error {
+	if !c.IsCloud() {
+		body := map[string]any{"name": name, "dryRun": false}
+		return c.Send(ctx, "DELETE", c.dcBranchUtilsPath(owner, slug), body, nil)
+	}
+	path := c.RepoPath(owner, slug) + "/refs/branches/" + url.PathEscape(name)
+	return c.Send(ctx, "DELETE", path, nil, nil)
+}
+
+// DefaultBranch returns the repository's default branch name.
+func (c *Client) DefaultBranch(ctx context.Context, owner, slug string) (string, error) {
+	if c.IsCloud() {
+		repository, err := c.GetRepository(ctx, owner, slug)
+		if err != nil {
+			return "", err
+		}
+		if repository.MainBranch != nil {
+			if name := repository.MainBranch.Label(); name != "" {
+				return name, nil
+			}
+		}
+		return "", fmt.Errorf("repository %s/%s has no default branch", owner, slug)
+	}
+	var branch Branch
+	if err := c.Get(ctx, c.RepoPath(owner, slug)+"/branches/default", nil, &branch); err != nil {
+		return "", err
+	}
+	name := branch.Label()
+	if name == "" {
+		name = branch.DisplayID
+	}
+	if name == "" {
+		return "", fmt.Errorf("default branch response has no name")
+	}
+	return name, nil
 }

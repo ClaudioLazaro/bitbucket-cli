@@ -35,6 +35,18 @@ func TestNormalizeHost(t *testing.T) {
 	}
 }
 
+func TestNormalizeGitProtocolRejectsHTTP(t *testing.T) {
+	if got, err := config.NormalizeGitProtocol(""); err != nil || got != "https" {
+		t.Fatalf("default = %q, err = %v", got, err)
+	}
+	if got, err := config.NormalizeGitProtocol("ssh"); err != nil || got != "ssh" {
+		t.Fatalf("ssh = %q, err = %v", got, err)
+	}
+	if _, err := config.NormalizeGitProtocol("http"); err == nil {
+		t.Fatal("http must be rejected")
+	}
+}
+
 func TestNormalizeHostRejectsEmpty(t *testing.T) {
 	if _, _, _, err := config.NormalizeHost("   "); err == nil {
 		t.Fatal("expected an error for an empty host")

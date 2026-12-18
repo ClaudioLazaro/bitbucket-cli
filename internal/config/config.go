@@ -41,12 +41,15 @@ type Config struct {
 
 // Host holds non-secret settings for one Bitbucket host.
 type Host struct {
-	Kind       string `yaml:"kind"`
-	User       string `yaml:"user,omitempty"`
-	AuthMethod string `yaml:"auth_method,omitempty"`
-	Workspace  string `yaml:"workspace,omitempty"`
-	Project    string `yaml:"project,omitempty"`
-	APIURL     string `yaml:"api_url,omitempty"`
+	Kind        string `yaml:"kind"`
+	User        string `yaml:"user,omitempty"`
+	AuthMethod  string `yaml:"auth_method,omitempty"`
+	Workspace   string `yaml:"workspace,omitempty"`
+	Project     string `yaml:"project,omitempty"`
+	APIURL      string `yaml:"api_url,omitempty"`
+	GitProtocol string `yaml:"git_protocol,omitempty"`
+	Editor      string `yaml:"editor,omitempty"`
+	Pager       string `yaml:"pager,omitempty"`
 }
 
 // Settings is the effective configuration for one command invocation, after
@@ -64,6 +67,9 @@ type Settings struct {
 	Project     string
 	Repo        string
 	ActiveHost  string
+	GitProtocol string
+	Editor      string
+	Pager       string
 }
 
 // IsCloud reports whether the effective host is Bitbucket Cloud.
@@ -191,11 +197,21 @@ func NormalizeHost(raw string) (hostname, kind, apiURL string, err error) {
 
 // Resolve merges the config file with BK_* environment variables.
 func Resolve(cfg *Config, dir string) (Settings, error) {
-	s := Settings{ConfigDir: dir, ActiveHost: cfg.ActiveHost}
+	return ResolveWithOverride(cfg, dir, "")
+}
+
+// ResolveWithOverride is Resolve with an explicit host selector (usually the
+// --hostname flag). The override takes precedence over BK_HOST and active_host.
+func ResolveWithOverride(cfg *Config, dir, hostOverride string) (Settings, error) {
+	s := Settings{ConfigDir: dir, ActiveHost: cfg.ActiveHost, GitProtocol: "https"}
 
 	hostname := ""
-	if raw := os.Getenv("BK_HOST"); raw != "" {
-		h, kind, api, err := NormalizeHost(raw)
+	rawHost := strings.TrimSpace(hostOverride)
+	if rawHost == "" {
+		rawHost = os.Getenv("BK_HOST")
+	}
+	if rawHost != "" {
+		h, kind, api, err := NormalizeHost(rawHost)
 		if err != nil {
 			return s, err
 		}
@@ -232,6 +248,15 @@ func Resolve(cfg *Config, dir string) (Settings, error) {
 		s.AuthMethod = hc.AuthMethod
 		s.Workspace = hc.Workspace
 		s.Project = hc.Project
+		if hc.GitProtocol != "" {
+			protocol, err := NormalizeGitProtocol(hc.GitProtocol)
+			if err != nil {
+				return s, fmt.Errorf("host %s: %w", hostname, err)
+			}
+			s.GitProtocol = protocol
+		}
+		s.Editor = hc.Editor
+		s.Pager = hc.Pager
 	}
 
 	if v := os.Getenv("BK_API_URL"); v != "" {
@@ -255,6 +280,19 @@ func Resolve(cfg *Config, dir string) (Settings, error) {
 	}
 	if v := os.Getenv("BK_REPO"); v != "" {
 		s.Repo = v
+	}
+	if v := os.Getenv("BK_GIT_PROTOCOL"); v != "" {
+		p, err := NormalizeGitProtocol(v)
+		if err != nil {
+			return s, err
+		}
+		s.GitProtocol = p
+	}
+	if v := os.Getenv("BK_EDITOR"); v != "" {
+		s.Editor = v
+	}
+	if v := os.Getenv("BK_PAGER"); v != "" {
+		s.Pager = v
 	}
 	if v := os.Getenv("BK_TOKEN"); v != "" {
 		s.Token = v
@@ -289,6 +327,18 @@ func normalizeMethod(m string) (string, error) {
 		return AuthBearer, nil
 	default:
 		return "", fmt.Errorf("invalid auth method %q: use basic or bearer", m)
+	}
+}
+
+// NormalizeGitProtocol validates the protocol used for clone URLs.
+func NormalizeGitProtocol(p string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "", "https":
+		return "https", nil
+	case "ssh":
+		return "ssh", nil
+	default:
+		return "", fmt.Errorf("invalid git protocol %q: use https or ssh", p)
 	}
 }
 

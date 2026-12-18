@@ -18,6 +18,22 @@ type Page[T any] struct {
 	NextPageStart *int   `json:"nextPageStart"`
 }
 
+const (
+	// defaultPageSize is the page size requested when the caller does not
+	// impose a lower limit.
+	defaultPageSize = 100
+	// maxPages guards against a server that never signals the end.
+	maxPages = 1000
+)
+
+func cloneValues(src url.Values) url.Values {
+	out := url.Values{}
+	for key, values := range src {
+		out[key] = append([]string(nil), values...)
+	}
+	return out
+}
+
 // GetAll follows pagination until limit items are collected (0 means all) or
 // the collection ends.
 func GetAll[T any](ctx context.Context, c *Client, path string, q url.Values, limit int) ([]T, error) {
@@ -25,37 +41,33 @@ func GetAll[T any](ctx context.Context, c *Client, path string, q url.Values, li
 	nextURL := ""
 	start := -1
 
-	for pageNo := 0; pageNo < 1000; pageNo++ {
-		query := url.Values{}
-		for key, values := range q {
-			query[key] = append([]string(nil), values...)
-		}
+	for pageNo := 0; pageNo < maxPages; pageNo++ {
 		requestPath := path
+		var query url.Values
 		if nextURL != "" {
+			// Cloud next URLs are absolute and already carry their query
+			// parameters; adding ours would be both redundant and, if the URL
+			// is fetched verbatim, wrong.
 			requestPath = nextURL
-			query = nil
-		} else if start >= 0 {
-			query.Set("start", strconv.Itoa(start))
-		}
-
-		if limit > 0 {
-			remaining := limit - len(out)
-			if remaining <= 0 {
-				break
+		} else {
+			query = cloneValues(q)
+			if start >= 0 {
+				query.Set("start", strconv.Itoa(start))
 			}
-			if remaining > 100 {
-				remaining = 100
+			pageSize := defaultPageSize
+			if limit > 0 {
+				remaining := limit - len(out)
+				if remaining <= 0 {
+					break
+				}
+				if remaining < pageSize {
+					pageSize = remaining
+				}
 			}
 			if c.IsCloud() {
-				query.Set("pagelen", strconv.Itoa(remaining))
+				query.Set("pagelen", strconv.Itoa(pageSize))
 			} else {
-				query.Set("limit", strconv.Itoa(remaining))
-			}
-		} else if pageNo == 0 {
-			if c.IsCloud() {
-				query.Set("pagelen", "100")
-			} else {
-				query.Set("limit", "100")
+				query.Set("limit", strconv.Itoa(pageSize))
 			}
 		}
 
@@ -72,7 +84,7 @@ func GetAll[T any](ctx context.Context, c *Client, path string, q url.Values, li
 			start = -1
 			continue
 		}
-		if !page.IsLastPage && page.NextPageStart != nil {
+		if !c.IsCloud() && !page.IsLastPage && page.NextPageStart != nil {
 			nextURL = ""
 			start = *page.NextPageStart
 			continue
