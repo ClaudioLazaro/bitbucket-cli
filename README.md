@@ -68,8 +68,8 @@ gh run download --repo ClaudioLazaro/bitbucket-cli --name bk-snapshot
 Para publicar uma release:
 
 ```sh
-git tag v0.1.2
-git push origin v0.1.2
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 ## Autenticação

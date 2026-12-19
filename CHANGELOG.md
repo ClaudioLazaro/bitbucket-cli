@@ -6,6 +6,8 @@ usa [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
 ### Adicionado (itens estruturantes)
 
 - **OAuth 2.0**: `bk auth login --web` (authorization code com callback local,
@@ -215,6 +217,8 @@ preparada para Data Center.
 - Sem extensões, pager ou renderização de Markdown.
 - `download upload` usa arquivo temporário para multipart, não streaming puro.
 
+[Unreleased]: https://github.com/ClaudioLazaro/bitbucket-cli/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/ClaudioLazaro/bitbucket-cli/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/ClaudioLazaro/bitbucket-cli/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/ClaudioLazaro/bitbucket-cli/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ClaudioLazaro/bitbucket-cli/releases/tag/v0.1.0
